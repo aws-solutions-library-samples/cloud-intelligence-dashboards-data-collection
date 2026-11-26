@@ -328,7 +328,7 @@ Parameters:
    Default: 'no'
   IncludeKiroUserActivityModule:
     Type: String
-    Description: "Collects Kiro user activity report CSVs from customer-managed source buckets (pull-based). Customers apply a bucket policy granting read access to the collection Lambda role."
+    Description: "Collects Kiro user activity report CSVs from customer-managed source buckets (pull-based). Each source account applies a bucket policy that both grants the Kiro service write access to deliver reports and grants the collection Lambda role read access. See the BucketPolicyExample stack output. An SSE-KMS bucket also needs a key policy statement."
     AllowedValues: ['yes', 'no']
     Default: 'no'
   KiroSourceBuckets:
