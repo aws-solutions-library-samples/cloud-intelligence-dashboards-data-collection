@@ -506,7 +506,9 @@ def trigger_kiro_collection(account_id):
     The Kiro collector is a scheduled Lambda (not part of the state-machine
     collection triggered by trigger_update) and it only reads yesterday/today, so
     we seed a synthetic report for today into the source bucket and invoke the
-    Lambda synchronously to populate the kiro_user_activity table for the test.
+    Lambda synchronously to populate the kiro_user_activity and
+    kiro_user_activity_metrics tables for the test. The report includes dynamic
+    tool, agent-mode, outcome and request-level columns, as written by Kiro.
     """
     source_bucket = KIRO_SOURCE_BUCKETS.split(',')[0].strip()
     now = time.gmtime()
@@ -517,9 +519,13 @@ def trigger_kiro_collection(account_id):
     )
     csv_body = (
         "Date,UserId,Client_Type,Chat_Conversations,Credits_Used,Overage_Cap,"
-        "Overage_Credits_Used,Overage_Enabled,ProfileId,Subscription_Tier,Total_Messages\n"
+        "Overage_Credits_Used,Overage_Enabled,ProfileId,Subscription_Tier,Total_Messages,"
+        "fs_write_tool_calls,str_replace_tool_calls,read_file_tool_calls,"
+        "completed_tool_calls_by_outcome_client,spec_tool_calls_by_agent_mode_client,"
+        "Client_Version,Requests_With_Tools,Answers_Cut_Off,Avg_Response_Ms\n"
         f"{now.tm_year}-{now.tm_mon:02d}-{now.tm_mday:02d},"
-        "test-user-0001,KIRO_IDE,3,39.45,0,0,false,test-profile,PROPLUS,139\n"
+        "test-user-0001,KIRO_IDE,3,39.45,0,0,false,test-profile,PROPLUS,139,"
+        "4,2,6,11,3,1.0.0,53,0,16884\n"
     )
     boto3.client('s3').put_object(Bucket=source_bucket, Key=key, Body=csv_body, ContentType='text/csv')
     response = boto3.client('lambda').invoke(

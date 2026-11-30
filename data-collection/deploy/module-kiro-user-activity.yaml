@@ -82,6 +82,9 @@ Outputs:
   TableName:
     Description: "Athena table name for the Kiro user activity data"
     Value: !Sub "${DatabaseName}.kiro_user_activity"
+  MetricsTableName:
+    Description: "Athena table with every column of the Kiro user activity reports, one row per metric"
+    Value: !Sub "${DatabaseName}.kiro_user_activity_metrics"
   KmsKeyPolicyExample:
     Description: "ONLY needed if a Kiro source bucket is encrypted with a customer-managed KMS key (SSE-KMS). Replace YOUR-KIRO-BUCKET-NAME, then add BOTH statements to the KEY POLICY of that key, in the account that owns the key, and set the key ARN in the KiroSourceBucketsKmsKeyArns parameter. A bucket policy cannot authorize KMS calls, so without these the key blocks both sides: Kiro cannot WRITE reports (AccessDenied on kms:GenerateDataKey, so no report is delivered at all) and this module cannot READ them (AccessDenied on kms:Decrypt) — even though s3:PutObject and s3:GetObject are allowed. The encryption-context condition confines both grants to that one bucket; keep its trailing '*', because S3 passes the BUCKET arn as context when S3 Bucket Keys are enabled and the OBJECT arn when they are not. No action needed for unencrypted or SSE-S3 (AES256) buckets."
     Value: !Sub |
@@ -149,6 +152,7 @@ Resources:
                   - "s3:PutObject"
                 Resource:
                   - !Sub "${DestinationBucketARN}/kiro-user-activity/*"
+                  - !Sub "${DestinationBucketARN}/kiro-user-activity-metrics/*"
               # ListBucket on the destination prefix so the collector can see
               # which (account, region, date) data has already been imported and
               # only pull what is missing (checkpoint / backfill reconcile).
@@ -159,7 +163,9 @@ Resources:
                   - !Ref DestinationBucketARN
                 Condition:
                   StringLike:
-                    "s3:prefix": "kiro-user-activity/*"
+                    "s3:prefix":
+                      - "kiro-user-activity/*"
+                      - "kiro-user-activity-metrics/*"
         - PolicyName: "GlueRegisterPartitions"
           PolicyDocument:
             Version: "2012-10-17"
@@ -178,6 +184,7 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
                   - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseName}"
                   - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseName}/kiro_user_activity"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseName}/kiro_user_activity_metrics"
         - !If
           - NeedDataBucketsKms
           - PolicyName: "KMS"
@@ -255,6 +262,7 @@ Resources:
           import json
           import io
           import csv
+          import math
           import boto3
 
           s3 = boto3.client('s3')
@@ -264,8 +272,10 @@ Resources:
           SOURCE_BUCKETS = os.environ['SOURCE_BUCKETS'].split(',')
           SOURCE_PREFIX = os.environ['SOURCE_PREFIX']
           DEST_PREFIX = 'kiro-user-activity'
+          METRICS_PREFIX = 'kiro-user-activity-metrics'
           GLUE_DATABASE = os.environ['GLUE_DATABASE']
           GLUE_TABLE = os.environ['GLUE_TABLE']
+          GLUE_METRICS_TABLE = os.environ['GLUE_METRICS_TABLE']
 
           # Validation marker pattern: UUID-formatted filenames
           def is_validation_marker(key):
@@ -365,6 +375,72 @@ Resources:
 
               return output.getvalue(), row_count
 
+          # Long-format copy of the whole report. The report has static columns plus
+          # dynamic columns per model and tool, client-measured tool columns and
+          # request-level columns; their number and position change from day to day
+          # (https://kiro.dev/docs/enterprise/monitor-and-track/user-activity/csv/).
+          # Every column that is not an identity column becomes one row
+          # (metric_name, value), so new columns need no code or schema change.
+          METRICS_IDENTITY_COLUMNS = {
+              'date': 'date',
+              'userid': 'userid',
+              'user_email': 'user_email',
+              'client_type': 'client_type',
+              'profileid': 'profileid',
+              'subscription_tier': 'subscription_tier',
+              'new_user': 'new_user',
+          }
+          METRICS_COLUMNS = list(METRICS_IDENTITY_COLUMNS.values()) + [
+              'metric_name', 'metric_value_num', 'metric_value_str'
+          ]
+
+          def is_number(value):
+              try:
+                  return math.isfinite(float(value))
+              except ValueError:
+                  return False
+
+          def transform_csv_metrics(original_text):
+              """Unpivot a raw Kiro report CSV into (identity, metric_name, value) rows.
+
+              Columns are matched by header name, case-insensitively for the
+              identity columns. Empty values are skipped. Numeric values go to
+              metric_value_num, other values (e.g. Client_Version) to
+              metric_value_str.
+              """
+              reader = csv.DictReader(io.StringIO(original_text))
+              headers = reader.fieldnames or []
+              roles = {h: METRICS_IDENTITY_COLUMNS.get(h.strip().lower()) for h in headers}
+
+              output = io.StringIO()
+              writer = csv.DictWriter(output, fieldnames=METRICS_COLUMNS)
+              writer.writeheader()
+
+              row_count = 0
+              for row in reader:
+                  identity = {c: '' for c in METRICS_IDENTITY_COLUMNS.values()}
+                  for header, role in roles.items():
+                      if role:
+                          identity[role] = (row.get(header) or '').strip()
+                  for header, role in roles.items():
+                      if role:
+                          continue
+                      value = (row.get(header) or '').strip()
+                      if value == '':
+                          continue
+                      record = dict(identity)
+                      record['metric_name'] = header.strip()
+                      if is_number(value):
+                          record['metric_value_num'] = value
+                          record['metric_value_str'] = ''
+                      else:
+                          record['metric_value_num'] = ''
+                          record['metric_value_str'] = value
+                      writer.writerow(record)
+                      row_count += 1
+
+              return output.getvalue(), row_count
+
           # A source bucket encrypted with a customer-managed KMS key fails here with
           # AccessDenied even when the bucket policy allows s3:GetObject, because the
           # Lambda role also needs kms:Decrypt on the key AND the key policy must
@@ -401,40 +477,92 @@ Resources:
                   return None
               return account_id, region, year, month, day, parts[-1]
 
-          def dest_key_for(account_id, region, year, month, day, filename):
+          def dest_key_for(pkey, filename, prefix=DEST_PREFIX):
               """Hive-partitioned destination key. account_id/region/date are encoded
               as partition folders (not in the file body)."""
-              return (f'{DEST_PREFIX}/account_id={account_id}/region={region}/'
+              account_id, region, year, month, day = pkey
+              return (f'{prefix}/account_id={account_id}/region={region}/'
                       f'year={year}/month={month}/day={day}/{filename}')
 
-          def list_imported_dest_keys():
+          def list_imported_dest_keys(prefix=DEST_PREFIX):
               """Set of destination keys already present, used as the import
               checkpoint so we only pull source files that are missing."""
               imported = set()
               paginator = s3.get_paginator('list_objects_v2')
-              for page in paginator.paginate(Bucket=DEST_BUCKET, Prefix=f'{DEST_PREFIX}/'):
+              for page in paginator.paginate(Bucket=DEST_BUCKET, Prefix=f'{prefix}/'):
                   for obj in page.get('Contents', []):
                       imported.add(obj['Key'])
               return imported
 
-          def register_partition(account_id, region, year, month, day, sd_template):
+          def register_partition(pkey, sd_template, table=GLUE_TABLE, prefix=DEST_PREFIX):
               """Register one Hive partition in Glue (idempotent). The storage
               descriptor is cloned from the table and pointed at the partition path."""
-              location = (f's3://{DEST_BUCKET}/{DEST_PREFIX}/account_id={account_id}/'
+              account_id, region, year, month, day = pkey
+              location = (f's3://{DEST_BUCKET}/{prefix}/account_id={account_id}/'
                           f'region={region}/year={year}/month={month}/day={day}/')
               sd = dict(sd_template)
               sd['Location'] = location
               try:
                   glue.create_partition(
                       DatabaseName=GLUE_DATABASE,
-                      TableName=GLUE_TABLE,
+                      TableName=table,
                       PartitionInput={
-                          'Values': [account_id, region, year, month, day],
+                          'Values': list(pkey),
                           'StorageDescriptor': sd,
                       },
                   )
               except glue.exceptions.AlreadyExistsException:
                   pass
+
+          def table_sd(table):
+              """Storage descriptor template of a table (for partition registration)."""
+              try:
+                  return glue.get_table(DatabaseName=GLUE_DATABASE, Name=table)['Table']['StorageDescriptor']
+              except Exception as e:
+                  print(f'Warning: could not read Glue table {table} for partition registration: {e}')
+                  return None
+
+          def import_report(source_bucket, key, parsed, state):
+              """Copy one source report into each table that does not have it yet.
+
+              kiro_user_activity and kiro_user_activity_metrics have separate
+              checkpoints: after an upgrade, files already in kiro_user_activity are
+              read once more to backfill the metrics table. Returns True if at least
+              one file was written.
+              """
+              *partition, filename = parsed
+              pkey = tuple(partition)
+              targets = [
+                  (transform_csv, dest_key_for(pkey, filename), state['imported'],
+                   'total_rows', GLUE_TABLE, DEST_PREFIX, state['sd_template']),
+                  (transform_csv_metrics, dest_key_for(pkey, filename, METRICS_PREFIX), state['imported_metrics'],
+                   'total_metric_rows', GLUE_METRICS_TABLE, METRICS_PREFIX, state['sd_metrics']),
+              ]
+              targets = [t for t in targets if t[1] not in t[2]]
+              if not targets:
+                  return False  # already imported — checkpoint hit
+
+              response = s3.get_object(Bucket=source_bucket, Key=key)
+              original = response['Body'].read().decode('utf-8')
+              written = False
+              for transform, out_key, done, counter, table, prefix, sd_template in targets:
+                  body, rows = transform(original)
+                  if rows == 0:
+                      continue
+                  s3.put_object(
+                      Bucket=DEST_BUCKET,
+                      Key=out_key,
+                      Body=body.encode('utf-8'),
+                      ContentType='text/csv'
+                  )
+                  done.add(out_key)
+                  state[counter] += rows
+                  written = True
+                  # Register the partition once per (table, acct, region, y, m, d).
+                  if sd_template is not None and (table, pkey) not in state['partitions_seen']:
+                      register_partition(pkey, sd_template, table=table, prefix=prefix)
+                      state['partitions_seen'].add((table, pkey))
+              return written
 
           def lambda_handler(event, context):
               # Full source-vs-destination reconcile: every run compares what each
@@ -442,21 +570,16 @@ Resources:
               # only the difference. This provides checkpointing (transient failures
               # self-heal on the next run) and backfill (older gaps are filled) with
               # no separate state store — the destination itself is the checkpoint.
-
-              # Storage descriptor template from the table (for partition registration).
-              try:
-                  sd_template = glue.get_table(
-                      DatabaseName=GLUE_DATABASE, Name=GLUE_TABLE
-                  )['Table']['StorageDescriptor']
-              except Exception as e:
-                  sd_template = None
-                  print(f'Warning: could not read Glue table for partition registration: {e}')
-
-              imported = list_imported_dest_keys()
-
+              state = {
+                  'sd_template': table_sd(GLUE_TABLE),
+                  'sd_metrics': table_sd(GLUE_METRICS_TABLE),
+                  'imported': list_imported_dest_keys(DEST_PREFIX),
+                  'imported_metrics': list_imported_dest_keys(METRICS_PREFIX),
+                  'total_rows': 0,
+                  'total_metric_rows': 0,
+                  'partitions_seen': set(),
+              }
               total_copied = 0
-              total_rows = 0
-              partitions_seen = set()
               errors = []
 
               for source_bucket in SOURCE_BUCKETS:
@@ -481,31 +604,9 @@ Resources:
                               parsed = parse_source_key(key)
                               if not parsed:
                                   continue
-                              account_id, region, year, month, day, filename = parsed
-
-                              dest_key = dest_key_for(account_id, region, year, month, day, filename)
-                              if dest_key in imported:
-                                  continue  # already imported — checkpoint hit
-
                               try:
-                                  response = s3.get_object(Bucket=source_bucket, Key=key)
-                                  original = response['Body'].read().decode('utf-8')
-                                  transformed, rows = transform_csv(original)
-                                  if rows > 0:
-                                      s3.put_object(
-                                          Bucket=DEST_BUCKET,
-                                          Key=dest_key,
-                                          Body=transformed.encode('utf-8'),
-                                          ContentType='text/csv'
-                                      )
-                                      imported.add(dest_key)
+                                  if import_report(source_bucket, key, parsed, state):
                                       total_copied += 1
-                                      total_rows += rows
-                                      # Register the partition once per (acct,region,y,m,d).
-                                      pkey = (account_id, region, year, month, day)
-                                      if sd_template is not None and pkey not in partitions_seen:
-                                          register_partition(account_id, region, year, month, day, sd_template)
-                                          partitions_seen.add(pkey)
                               except Exception as e:
                                   errors.append(f'{source_bucket}/{key}: {describe_error(e)}')
                   except Exception as e:
@@ -514,8 +615,9 @@ Resources:
               result = {
                   'statusCode': 200,
                   'total_files_copied': total_copied,
-                  'total_rows_written': total_rows,
-                  'partitions_registered': len(partitions_seen),
+                  'total_rows_written': state['total_rows'],
+                  'total_metric_rows_written': state['total_metric_rows'],
+                  'partitions_registered': len(state['partitions_seen']),
                   'error_count': len(errors),
                   'errors': errors[:20]
               }
@@ -544,6 +646,7 @@ Resources:
           SOURCE_PREFIX: !Ref KiroActivityPrefix
           GLUE_DATABASE: !Ref DatabaseName
           GLUE_TABLE: kiro_user_activity
+          GLUE_METRICS_TABLE: kiro_user_activity_metrics
     Metadata:
       cfn_nag:
         rules_to_suppress:
@@ -655,6 +758,126 @@ Resources:
               Type: string
             - Name: model_messages
               Type: string
+
+  # Every column of the Kiro report, one row per (user, day, client, metric).
+  # Same partitions and partition registration as kiro_user_activity.
+  # metric_name keeps the header written by Kiro (e.g. str_replace_tool_calls,
+  # Requests_With_Tools, completed_tool_calls_by_outcome_client).
+  KiroUserActivityMetricsTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref DatabaseName
+      TableInput:
+        Name: kiro_user_activity_metrics
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: csv
+          skip.header.line.count: "1"
+        PartitionKeys:
+          - Name: account_id
+            Type: string
+          - Name: region
+            Type: string
+          - Name: year
+            Type: string
+          - Name: month
+            Type: string
+          - Name: day
+            Type: string
+        StorageDescriptor:
+          Location: !Sub "s3://${DestinationBucket}/kiro-user-activity-metrics/"
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.serde2.OpenCSVSerde
+            Parameters:
+              separatorChar: ","
+              quoteChar: "\""
+              escapeChar: "\\"
+          Columns:
+            - Name: date
+              Type: string
+            - Name: userid
+              Type: string
+            - Name: user_email
+              Type: string
+            - Name: client_type
+              Type: string
+            - Name: profileid
+              Type: string
+            - Name: subscription_tier
+              Type: string
+            - Name: new_user
+              Type: string
+            - Name: metric_name
+              Type: string
+            - Name: metric_value_num
+              Type: string
+            - Name: metric_value_str
+              Type: string
+
+  # Weekly usage measures per user, derived from kiro_user_activity_metrics.
+  # Totals are kept next to the ratios so dashboards can aggregate correctly
+  # (sum the totals, then divide). write = fs_write + str_replace + execute_bash
+  # + execute_pwsh tool calls; read = read_file + list_directory tool calls.
+  KiroUserActivityWeeklyQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Database: !Ref DatabaseName
+      Description: !Sub "Weekly Kiro usage measures per user, from ${CFDataName} metrics"
+      Name: !Sub "${CFDataName}_weekly_view"
+      QueryString: !Sub |
+        CREATE OR REPLACE VIEW kiro_user_activity_weekly AS
+        WITH daily AS (
+          SELECT
+            account_id, region, userid, client_type,
+            max(nullif(user_email, '')) AS user_email,
+            CAST(date_parse(concat(year, '-', month, '-', day), '%Y-%m-%d') AS date) AS day_date,
+            sum(CASE WHEN metric_name = 'Total_Messages' THEN try_cast(metric_value_num AS double) END) AS total_messages,
+            sum(CASE WHEN metric_name = 'Chat_Conversations' THEN try_cast(metric_value_num AS double) END) AS chat_conversations,
+            sum(CASE WHEN metric_name = 'Credits_Used' THEN try_cast(metric_value_num AS double) END) AS credits_used,
+            sum(CASE WHEN metric_name = 'Requests_With_Tools' THEN try_cast(metric_value_num AS double) END) AS requests_with_tools,
+            sum(CASE WHEN metric_name = 'Answers_Cut_Off' THEN try_cast(metric_value_num AS double) END) AS answers_cut_off,
+            sum(CASE WHEN metric_name IN ('fs_write_tool_calls', 'str_replace_tool_calls',
+                                          'execute_bash_tool_calls', 'execute_pwsh_tool_calls')
+                     THEN try_cast(metric_value_num AS double) END) AS write_tool_calls,
+            sum(CASE WHEN metric_name IN ('read_file_tool_calls', 'list_directory_tool_calls')
+                     THEN try_cast(metric_value_num AS double) END) AS read_tool_calls,
+            sum(CASE WHEN regexp_like(metric_name, '_tool_calls$') THEN try_cast(metric_value_num AS double) END) AS total_tool_calls,
+            sum(CASE WHEN metric_name = 'spec_tool_calls_by_agent_mode_client' THEN try_cast(metric_value_num AS double) END) AS spec_tool_calls,
+            sum(CASE WHEN metric_name = 'vibe_tool_calls_by_agent_mode_client' THEN try_cast(metric_value_num AS double) END) AS vibe_tool_calls,
+            sum(CASE WHEN metric_name = 'completed_tool_calls_by_outcome_client' THEN try_cast(metric_value_num AS double) END) AS completed_tool_calls,
+            sum(CASE WHEN metric_name = 'abort_tool_calls_by_outcome_client' THEN try_cast(metric_value_num AS double) END) AS abort_tool_calls,
+            sum(CASE WHEN metric_name = 'error_tool_calls_by_outcome_client' THEN try_cast(metric_value_num AS double) END) AS error_tool_calls
+          FROM "${DatabaseName}"."kiro_user_activity_metrics"
+          GROUP BY 1, 2, 3, 4, 6
+        )
+        SELECT
+          account_id, region, userid, client_type,
+          max(user_email) AS user_email,
+          date_trunc('week', day_date) AS week_start,
+          count(DISTINCT CASE WHEN total_messages > 0 THEN day_date END) AS active_days,
+          count(DISTINCT CASE WHEN total_messages > 0 AND total_tool_calls > 0 THEN day_date END) AS active_days_with_tool_data,
+          sum(total_messages) AS total_messages,
+          sum(chat_conversations) AS chat_conversations,
+          sum(credits_used) AS credits_used,
+          sum(requests_with_tools) AS requests_with_tools,
+          sum(answers_cut_off) AS answers_cut_off,
+          sum(write_tool_calls) AS write_tool_calls,
+          sum(read_tool_calls) AS read_tool_calls,
+          sum(total_tool_calls) AS total_tool_calls,
+          sum(spec_tool_calls) AS spec_tool_calls,
+          sum(vibe_tool_calls) AS vibe_tool_calls,
+          sum(completed_tool_calls) AS completed_tool_calls,
+          sum(abort_tool_calls) AS abort_tool_calls,
+          sum(error_tool_calls) AS error_tool_calls,
+          sum(write_tool_calls) / nullif(sum(write_tool_calls) + sum(read_tool_calls), 0) AS write_action_ratio,
+          sum(spec_tool_calls) / nullif(sum(spec_tool_calls) + sum(vibe_tool_calls), 0) AS spec_share,
+          sum(completed_tool_calls) / nullif(sum(completed_tool_calls) + sum(abort_tool_calls) + sum(error_tool_calls), 0) AS tool_success_rate,
+          sum(requests_with_tools) / nullif(sum(total_messages), 0) AS tool_use_rate
+        FROM daily
+        GROUP BY 1, 2, 3, 4, 6
 
   AnalyticsExecutor:
     Type: Custom::LambdaAnalyticsExecutor
