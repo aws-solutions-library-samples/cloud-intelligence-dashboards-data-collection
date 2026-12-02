@@ -313,9 +313,10 @@ Resources:
               except ClientError as exc:
                   if exc.response.get('Error', {}).get('Code') == 'SubscriptionRequiredException':
                       logger.error(
-                          "Service lifecycle collection skipped: this account does not have a Business, Enterprise On-Ramp "
-                          "or Enterprise Support plan. The AWS Health API (DescribeServiceLifecycle) requires one of these "
-                          "plans on the data collection account. The other reference data collections continue. "
+                          "Service lifecycle collection skipped: this account does not have an AWS Business Support, "
+                          "AWS Enterprise Support, or AWS Unified Operations support plan. The AWS Health API "
+                          "(DescribeServiceLifecycle) requires one of these plans on the data collection account. "
+                          "The other reference data collections continue. "
                           "To collect service lifecycle data, enable a qualifying support plan on this account."
                       )
                   else:

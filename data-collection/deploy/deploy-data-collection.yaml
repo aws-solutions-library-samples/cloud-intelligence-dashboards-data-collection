@@ -295,7 +295,7 @@ Parameters:
     Default: 'yes'
   IncludeHealthEventsModule:
     Type: String
-    Description: Collects AWS Health Events data
+    Description: "Collects AWS Health Events data (NOTE: requires AWS Business Support, AWS Enterprise Support, or AWS Unified Operations support plan and Organizational View for Health feature enabled)"
     AllowedValues: ['yes', 'no']
     Default: 'yes'
   IncludeLicenseManagerModule:
