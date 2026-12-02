@@ -367,6 +367,10 @@ def test_elasticache_reserved_cache_nodes_offerings_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."reference_elasticache_reserved_cache_nodes_offerings" LIMIT 10;')
     assert len(data) > 0, 'elasticache_reserved_cache_nodes_offerings is empty'
 
+def test_reference_service_lifecycle_data(athena):
+    data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."reference_service_lifecycle" LIMIT 10;')
+    assert len(data) > 0, 'reference_service_lifecycle is empty'
+
 def test_rds_maintenance_data(athena):
     """Test RDS module maintenance data collection"""
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."rds_maintenance_data" LIMIT 10;')
