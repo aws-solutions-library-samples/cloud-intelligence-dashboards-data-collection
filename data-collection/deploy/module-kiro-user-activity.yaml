@@ -82,8 +82,12 @@ Outputs:
   TableName:
     Description: "Athena table name for the Kiro user activity data"
     Value: !Sub "${DatabaseName}.kiro_user_activity"
+  # NOTE: these statements are duplicated in the public implementation guide, on the
+  # "Kiro User Activity Dashboard" page (Prerequisites), which is the authoritative
+  # copy. If you change them here, change them there too. See the same note on
+  # BucketPolicyExample below for why the two copies drifting apart matters.
   KmsKeyPolicyExample:
-    Description: "ONLY needed if a Kiro source bucket is encrypted with a customer-managed KMS key (SSE-KMS). Replace YOUR-KIRO-BUCKET-NAME, then add BOTH statements to the KEY POLICY of that key, in the account that owns the key, and set the key ARN in the KiroSourceBucketsKmsKeyArns parameter. A bucket policy cannot authorize KMS calls, so without these the key blocks both sides: Kiro cannot WRITE reports (AccessDenied on kms:GenerateDataKey, so no report is delivered at all) and this module cannot READ them (AccessDenied on kms:Decrypt) — even though s3:PutObject and s3:GetObject are allowed. The encryption-context condition confines both grants to that one bucket; keep its trailing '*', because S3 passes the BUCKET arn as context when S3 Bucket Keys are enabled and the OBJECT arn when they are not. No action needed for unencrypted or SSE-S3 (AES256) buckets."
+    Description: "ONLY for a Kiro source bucket encrypted with a customer-managed KMS key (SSE-KMS); no action for unencrypted or SSE-S3 (AES256). Find the key with 'aws s3api get-bucket-encryption --bucket YOUR-KIRO-BUCKET-NAME' in the source account and read KMSMasterKeyID; its Region and account tell you who must make this change. Replace YOUR-KIRO-BUCKET-NAME below, add BOTH statements to the KEY POLICY of that key in the account that owns it, and set the key ARN in KiroSourceBucketsKmsKeyArns. A bucket policy cannot authorize KMS calls, so without these the key denies both sides: Kiro cannot WRITE (AccessDenied on kms:GenerateDataKey, no report delivered at all) and this module cannot READ (AccessDenied on kms:Decrypt). Resource is '*' because in a KEY policy that means THIS key, not any key; scope comes from the condition instead. Keep the trailing '*' on the encryption-context arn: S3 passes the BUCKET arn when S3 Bucket Keys are enabled and the OBJECT arn when they are not."
     Value: !Sub |
       [
         {
@@ -103,10 +107,33 @@ Outputs:
           "Condition": {"StringLike": {"kms:EncryptionContext:aws:s3:arn": "arn:${AWS::Partition}:s3:::YOUR-KIRO-BUCKET-NAME*"}}
         }
       ]
+  # NOTE: this policy is duplicated in the public implementation guide, on the
+  # "Kiro User Activity Dashboard" page (Step 2: Grant Bucket Access), which is the
+  # authoritative copy. If you change the statements here, change them there too.
+  # The two copies drifting apart is what caused the silent no-data incident this
+  # output was blamed for: it granted the collector read access but never granted
+  # the Kiro service write access, so delivery was denied and the collector
+  # reported total_files_copied: 0 with no error.
   BucketPolicyExample:
-    Description: "Example bucket policy statements for customers to apply to their Kiro log buckets. GetObject is scoped to the Kiro prefix and ListBucket is limited to that prefix via s3:prefix, matching the Lambda role's least-privilege identity policy. If the bucket is encrypted with a customer-managed KMS key, these statements are NOT sufficient on their own — see the KmsKeyPolicyExample output."
+    Description: "Example bucket policy statements to apply to each Kiro source bucket. Three statements: KiroLogsWrite lets the Kiro service deliver reports to the bucket, and the two AllowCIDKiroDataCollection statements let this module's Lambda role read them. Replace YOUR-KIRO-BUCKET-NAME with the bucket name, and YOUR-KIRO-BUCKET-ACCOUNT-ID with the ID of the account that OWNS that bucket - NOT this Data Collection account. An aws:SourceAccount value that does not match the bucket's own account blocks delivery silently, leaving an empty bucket and a clean-looking collector run. Object-level actions are scoped to the Kiro prefix; s3:ListBucket is bucket-level so it cannot be prefix-scoped in KiroLogsWrite, which mirrors the policy the Kiro console provisions. If the bucket is encrypted with a customer-managed KMS key these statements are NOT sufficient on their own: see the KmsKeyPolicyExample output."
     Value: !Sub |
       [
+        {
+          "Sid": "KiroLogsWrite",
+          "Effect": "Allow",
+          "Principal": {"Service": "q.${AWS::URLSuffix}"},
+          "Action": [
+            "s3:PutObject",
+            "s3:PutObjectAcl",
+            "s3:GetObject",
+            "s3:ListBucket"
+          ],
+          "Resource": [
+            "arn:${AWS::Partition}:s3:::YOUR-KIRO-BUCKET-NAME/${KiroActivityPrefix}*",
+            "arn:${AWS::Partition}:s3:::YOUR-KIRO-BUCKET-NAME"
+          ],
+          "Condition": {"StringEquals": {"aws:SourceAccount": "YOUR-KIRO-BUCKET-ACCOUNT-ID"}}
+        },
         {
           "Sid": "AllowCIDKiroDataCollectionRead",
           "Effect": "Allow",
