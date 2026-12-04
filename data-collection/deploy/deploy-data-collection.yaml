@@ -225,9 +225,9 @@ Parameters:
     Default: ""
   IncludeTAModule:
     Type: String
-    Description: Collects AWS Trusted Advisor recommendations data
+    Description: "Collects AWS Trusted Advisor recommendations data (NOTE: requires AWS Business Support, AWS Enterprise Support, or AWS Unified Operations support plan)"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeRightsizingModule:
     Type: String
     Description: "Collects AWS Cost Explorer Rightsizing Recommendations"
@@ -237,17 +237,17 @@ Parameters:
     Type: String
     Description: "Collects AWS Cost Explorer Cost Anomalies Recommendations"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeSupportCasesModule:
     Type: String
     Description: "Collects AWS Support Cases Data"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeInventoryCollectorModule:
     Type: String
     Description: Collects data about AMIs, EBS volumes and snapshots
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeComputeOptimizerModule:
     Type: String
     Description: Collects AWS Compute Optimizer service recommendations
@@ -276,12 +276,12 @@ Parameters:
     Type: String
     Description: Collects AWS Organizations data such as account Id, account name, organization parent and specified tags
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeBudgetsModule:
     Type: String
     Description: Collects AWS Budgets
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeTransitGatewayModule:
     Type: String
     Description: Collects AWS TransitGateway data
@@ -291,22 +291,22 @@ Parameters:
     Type: String
     Description: Collects AWS Backup data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeAWSFeedsModule:
     Type: String
     Description: Collects AWS Feeds data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeISVFeedsModule:
     Type: String
     Description: Collects ISV Feeds data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeHealthEventsModule:
     Type: String
-    Description: Collects AWS Health Events data
+    Description: "Collects AWS Health Events data (NOTE: requires AWS Business Support, AWS Enterprise Support, or AWS Unified Operations support plan and Organizational View for Health feature enabled)"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeLicenseManagerModule:
     Type: String
     Description: Collects Marketplace Licenses and Grants
@@ -314,14 +314,14 @@ Parameters:
     Default: 'no'
   IncludeQuickSightModule:
     Type: String
-    Description: Collects Amazon QuickSight users and groups details
+    Description: Collects Amazon Quick users and groups details
     AllowedValues: ['yes', 'no']
     Default: 'no'
   IncludeServiceQuotasModule:
    Type: String
    Description: Collects AWS Service Quotas data
    AllowedValues: ['yes', 'no']
-   Default: 'no'
+   Default: 'yes'
   IncludeResilienceHubModule:
    Type: String
    Description: Collects AWS Resilience Hub data
@@ -359,12 +359,12 @@ Parameters:
     Type: String
     Description: Collects Reference data for other modules
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeRDSModule:
     Type: String
     Description: Collects RDS operational details (e.g. pending maintenance) from your accounts. Requires the Inventory and Reference modules (enforced at deploy time).
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeDevOpsAgentModule:
     Type: String
     Description: Collects AWS DevOps Agent operational details (e.g. investigations, chats, journal records, tool calls) from your accounts. Stores truncated chat, finding and error text unless DevOpsAgentIncludeMessageText is no
@@ -402,6 +402,7 @@ Conditions:
   DeployIdentityCenterModule: !Equals [ !Ref IncludeIdentityCenterModule, "yes"]
   DeployBoto3Layer: !Or
     - !Condition DeployHealthEventsModule
+    - !Condition DeployIncludeReferenceModule
     - !Condition DeployDevOpsAgentModule
   DeployPricingModule: !Or
     - !Condition DeployInventoryCollectorModule
@@ -1752,6 +1753,7 @@ Resources:
             - RegionsInScopeIsEmpty
             - !Sub "${AWS::Region}"
             - !Join [ '', !Split [ ' ', !Ref RegionsInScope  ] ] # remove spaces
+        Boto3LayerArn: !Ref Boto3LayerVersion
 
   RDSModule:
     Type: AWS::CloudFormation::Stack
