@@ -16,10 +16,10 @@ if ! "$SCRIPT_DIR/layer-utils/boto3-layer-build.sh"; then
   [[ "$choice" != [yY] ]] && { echo "Aborted."; exit 1; }
 fi
 
-# Build common Lambda layer
+# Build common Lambda layer. deploy-data-collection.yaml always creates
+# CommonLayerVersion from this zip, so a release without it breaks every deploy.
 if ! "$SCRIPT_DIR/layer-utils/common-layer-build.sh"; then
-  read -p "Common layer build failed. Continue anyway? (y/N): " choice
-  [[ "$choice" != [yY] ]] && { echo "Aborted."; exit 1; }
+  echo "ERROR: common layer build failed. Aborted."; exit 1
 fi
 
 echo "sync to central bucket"

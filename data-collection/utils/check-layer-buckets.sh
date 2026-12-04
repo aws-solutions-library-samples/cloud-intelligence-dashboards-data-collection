@@ -10,6 +10,8 @@
 #   - stack instance status (CURRENT / OUTDATED / FAILED + reason)
 #   - the LayerBucket physical bucket and whether it exists in the SAME region
 #   - whether the current release artifacts are publicly readable
+#     (main-state-machine.json and layers/common-layer.zip, which every
+#     data collection stack deploys)
 # It also cross-checks the RegionMap in deploy-data-collection.yaml:
 #   - regions in RegionMap without a healthy stack instance (users would fail to deploy)
 #   - stack instances not present in RegionMap (dead weight)
@@ -41,6 +43,7 @@ if [[ -z "$VERSION" && -n "$code_root" && -f "$code_root/data-collection/utils/v
   VERSION=v$(jq -r '.version' "$code_root/data-collection/utils/version.json")
 fi
 ARTIFACT="cfn/data-collection/${VERSION}/source/step-functions/main-state-machine.json"
+COMMON_LAYER_ARTIFACT="cfn/data-collection/${VERSION}/layers/common-layer.zip"
 
 red()    { printf '\033[31m%s\033[0m' "$*"; }
 green()  { printf '\033[32m%s\033[0m' "$*"; }
@@ -84,6 +87,11 @@ for row in $(jq -r '.[] | @base64' <<<"$instances"); do
   if [[ -n "$VERSION" ]]; then
     http=$(curl -s -o /dev/null -w '%{http_code}' "https://${bucket}.s3.${region}.amazonaws.com/${ARTIFACT}")
     artifact_state=$http
+    if [[ "$http" == "200" ]]; then
+      # HEAD only: the layer zip is not downloaded
+      http=$(curl -s -I -o /dev/null -w '%{http_code}' "https://${bucket}.s3.${region}.amazonaws.com/${COMMON_LAYER_ARTIFACT}")
+      [[ "$http" != "200" ]] && artifact_state="layer-$http"
+    fi
   fi
 
   notes=""

@@ -34,7 +34,7 @@ Parameters:
   StepFunctionTemplate:
     Type: String
     Description: S3 key to the JSON template for the StepFunction
-    Default: cfn/data-collection/v3.14.9/source/step-functions/main-state-machine.json
+    Default: cfn/data-collection/v3.14.12/source/step-functions/main-state-machine.json
   CommonLayerArn:
     Type: String
     Description: ARN of an existing CID common Lambda layer. Leave empty to create one from CommonLayerKey.
@@ -42,7 +42,7 @@ Parameters:
   CommonLayerKey:
     Type: String
     Description: S3 key in CodeBucket of common-layer.zip, built by data-collection/utils/layer-utils/common-layer-build.sh
-    Default: cfn/data-collection/v3.14.9/layers/common-layer.zip
+    Default: cfn/data-collection/v3.14.12/layers/common-layer.zip
   StepFunctionExecutionRoleARN:
     Type: String
     Description: Common role for Step Function execution (<ResourcePrefix>StepFunctionExecutionRole)

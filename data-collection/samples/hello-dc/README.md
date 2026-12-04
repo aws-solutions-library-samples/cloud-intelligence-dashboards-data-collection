@@ -108,8 +108,9 @@ aws stepfunctions start-execution \
   --state-machine-arn arn:aws:states:<region>:$ACCOUNT:stateMachine:CID-DC-hello-dc-StateMachine
 ```
 
-- `StepFunctionTemplate` and `CommonLayerKey` default to the `v3.14.9` paths that `upload.sh` writes. Override them if your version differs.
-- To share one layer across modules, pass its ARN in `CommonLayerArn`. The stack then skips creating its own.
+- `StepFunctionTemplate` and `CommonLayerKey` default to the `v3.14.12` paths that `upload.sh` writes. Override them if your version differs.
+- The data collection stack always creates `<ResourcePrefix>Common-Layer` and exports its ARN as `<data collection stack name>-CommonLayerArn`. Pass that ARN in `CommonLayerArn` to use the shared layer; the sample stack then skips creating its own. For example: `CommonLayerArn=$(aws cloudformation list-exports --query "Exports[?Name=='<data collection stack name>-CommonLayerArn'].Value" --output text)`.
+- This sample is for reference only: the main stack, `upload.sh` and the release scripts don't deploy it. A module added to the main repo opts in to the shared layer through its own `CommonLayerArn` parameter, which you add to that module's nested stack in `deploy-data-collection.yaml`. See `.ai/specs/coding-standards.md` §2.5.
 
 ## Query
 
