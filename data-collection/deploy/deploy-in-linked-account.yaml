@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: CID Data Collection - Role for Linked Account v3.14.10
+Description: CID Data Collection - Role for Linked Account v3.14.12
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -23,6 +23,7 @@ Metadata:
         - IncludeServiceQuotasModule
         - IncludeResilienceHubModule
         - IncludeMarketplaceModule
+        - IncludeDevOpsAgentModule
     ParameterLabels:
       DataCollectionAccountID:
         default: 'Data Collection Account ID'
@@ -52,6 +53,8 @@ Metadata:
         default: 'Include Resilience Hub Module'
       IncludeMarketplaceModule:
         default: 'Include Marketplace Agreements Module'
+      IncludeDevOpsAgentModule:
+        default: 'Include DevOps Agent Data Collection Module'
 
 Parameters:
   DataCollectionAccountID:
@@ -90,6 +93,11 @@ Parameters:
     Description: Collects RDS CloudWatch metrics from your accounts
     AllowedValues: ['yes', 'no']
     Default: 'no'
+  IncludeRDSModule:
+    Type: String
+    Description: Collects RDS operational details (e.g. pending maintenance) from your accounts
+    AllowedValues: ['yes', 'no']
+    Default: 'no'
   IncludeEUCUtilizationModule:
     Type: String
     Description: Collects WorkSpaces CloudWatch metrics from your accounts
@@ -120,6 +128,11 @@ Parameters:
     Description: Collects Marketplace Agreement data from your accounts
     AllowedValues: ['yes', 'no']
     Default: 'no'
+  IncludeDevOpsAgentModule:
+    Type: String
+    Description: Collects AWS DevOps Agent operational details (e.g. investigations, chats, journal records, tool calls) from your accounts. Stores truncated chat, finding and error text unless DevOpsAgentIncludeMessageText is no in the data collection stack
+    AllowedValues: ['yes', 'no']
+    Default: 'no'
 
 Conditions:
   IncludeTAModulePolicy:                 !Equals [!Ref IncludeTAModule, "yes"]
@@ -127,12 +140,14 @@ Conditions:
   IncludeInventoryCollectorModulePolicy: !Equals [!Ref IncludeInventoryCollectorModule, "yes"]
   IncludeECSChargebackModulePolicy:      !Equals [!Ref IncludeECSChargebackModule, "yes"]
   IncludeRDSUtilizationModulePolicy:     !Equals [!Ref IncludeRDSUtilizationModule, "yes"]
+  IncludeRDSModulePolicy:                !Equals [!Ref IncludeRDSModule, "yes"]
   IncludeEUCUtilizationModulePolicy:     !Equals [!Ref IncludeEUCUtilizationModule, "yes"]
   IncludeBudgetsModulePolicy:            !Equals [!Ref IncludeBudgetsModule, "yes"]
   IncludeTransitGatewayModulePolicy:     !Equals [!Ref IncludeTransitGatewayModule, "yes"]
   IncludeServiceQuotasModulePolicy:      !Equals [!Ref IncludeServiceQuotasModule, "yes"]
   IncludeResilienceHubModulePolicy:      !Equals [!Ref IncludeResilienceHubModule, "yes"]
   IncludeMarketplaceModulePolicy:         !Equals [!Ref IncludeMarketplaceModule, "yes"]
+  IncludeDevOpsAgentModulePolicy:        !Equals [!Ref IncludeDevOpsAgentModule, "yes"]
 
 Outputs:
   LambdaRole:
@@ -165,6 +180,8 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}service-quotas-LambdaRole"
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}resilience-hub-LambdaRole"
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}marketplace-LambdaRole"
+                  - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}rds-LambdaRole"
+                  - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}devops-agent-LambdaRole"
       Path: /
     Metadata:
       cfn_nag:
@@ -257,6 +274,11 @@ Resources:
             Resource:
               - !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:snapshot:*"
               - !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:db:*"
+          - Effect: "Allow"
+            Action:
+              - "rds:DescribeDBClusterSnapshots"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:cluster-snapshot:*"          
           - Effect: "Allow"
             Action:
               - "es:DescribeDomain"
@@ -358,6 +380,50 @@ Resources:
         rules_to_suppress:
           - id: W12
             reason: "Policy is used for scanning of a wide range of resources"
+  # RDS Module policy - pending maintenance actions
+  RDSModulePolicy:
+    Type: 'AWS::IAM::Policy'
+    Condition: IncludeRDSModulePolicy
+    Properties:
+      PolicyName: RDSModulePolicy
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Action:
+              - "rds:DescribePendingMaintenanceActions"
+            Resource: "*" # Wildcard required as action does not support resource-level permissions
+      Roles:
+        - Ref: LambdaRole
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W12
+            reason: "DescribePendingMaintenanceActions does not support resource-level permissions"
+  # DevOps Agent Module policy - agent spaces, backlog tasks, executions, journal records, account usage (read-only)
+  DevOpsAgentModulePolicy:
+    Type: 'AWS::IAM::Policy'
+    Condition: IncludeDevOpsAgentModulePolicy
+    Properties:
+      PolicyName: DevOpsAgentModulePolicy
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Action:
+              - "aidevops:ListAgentSpaces"
+              - "aidevops:ListBacklogTasks"
+              - "aidevops:ListExecutions"
+              - "aidevops:ListJournalRecords"
+              - "aidevops:GetAccountUsage"
+            Resource: "*" # Wildcard required: list and account-usage actions do not support resource-level permissions
+      Roles:
+        - Ref: LambdaRole
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W12
+            reason: "DevOps Agent list and account-usage actions do not support resource-level permissions"
   # EUC Utilization policy
   EUCUtilizationPolicy:
     Type: 'AWS::IAM::Policy'
