@@ -38,7 +38,7 @@ import time
 import pytest
 import boto3
 
-from utils import athena_query
+from utils import athena_query, PREFIX
 
 from utils import create_case, trigger_collection, get_case_data, clean_bucket
 
@@ -214,6 +214,13 @@ def test_compute_optimizer_export_triggered(compute_optimizer, start_time):
     jobs_failed = [job for job in jobs_since_start if job.get('status') == 'failed']
     assert len(jobs_failed) == 0, f'Some jobs failed {jobs_failed}'
     # TODO: check how we can add better test, taking into account 15-30 mins delay of export in CO
+
+def test_common_layer_deployed(lambda_client):
+    """The main stack always deploys the common layer; modules attach it only when they opt in."""
+    layer_name = f'{PREFIX}Common-Layer'
+    versions = lambda_client.list_layer_versions(LayerName=layer_name)['LayerVersions']
+    assert versions, f'{layer_name} is not deployed'
+
 
 def test_health_events_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."health_events_detail_data" LIMIT 10;')
