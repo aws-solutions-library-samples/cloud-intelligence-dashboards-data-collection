@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Kiro User Activity - Pull-based Data Collection v3.14.12
+Description: Kiro User Activity - Pull-based Data Collection
 Transform: 'AWS::LanguageExtensions'
 
 Metadata:
