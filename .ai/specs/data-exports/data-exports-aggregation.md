@@ -115,6 +115,8 @@ Each crawler excludes:
 | `LegacyLocalBucket` | `yes` | Retain local S3 bucket for backward compatibility |
 | `SecondaryDestinationBucket` | `''` | Optional bucket for secondary data replication |
 | `LakeFormationEnabled` | `no` | Enable Lake Formation tag associations |
+| `RolePath` | `/` | Path of the crawler role (`CidDataExportCrawlerRole`) only; the other roles do not use it |
+| `PermissionsBoundary` | `''` | ARN of a permissions boundary policy attached to every IAM role in the stack; empty attaches none |
 | `AddScheduleForBlockingWrite` | `no` | Enable scheduled write blocking for QuickSight refresh |
 
 
