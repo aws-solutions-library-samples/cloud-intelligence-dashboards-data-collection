@@ -502,6 +502,37 @@ def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue):
     except Exception:
         pass
 
+def ensure_source_bucket(bucket_name):
+    """Create a module source bucket if it does not exist yet.
+
+    The Kiro and Bedrock modules read from buckets the customer already owns
+    (Kiro activity exports, Bedrock invocation logs); no stack creates them. The
+    test seeds synthetic data into them, so create a private bucket in the test
+    region when it is missing rather than failing the whole setup.
+    """
+    s3client = boto3.client('s3', region_name=region)
+    try:
+        s3client.head_bucket(Bucket=bucket_name)
+        return
+    except s3client.exceptions.ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') not in ('404', 'NoSuchBucket'):
+            raise
+    logger.info('Creating source bucket %s in %s', bucket_name, region)
+    params = {'Bucket': bucket_name}
+    if region != 'us-east-1':
+        params['CreateBucketConfiguration'] = {'LocationConstraint': region}
+    s3client.create_bucket(**params)
+    s3client.put_public_access_block(
+        Bucket=bucket_name,
+        PublicAccessBlockConfiguration={
+            'BlockPublicAcls': True,
+            'IgnorePublicAcls': True,
+            'BlockPublicPolicy': True,
+            'RestrictPublicBuckets': True,
+        },
+    )
+
+
 def trigger_kiro_collection(account_id):
     """Seed a Kiro user-activity report at today's partition and run the collector.
 
@@ -511,6 +542,7 @@ def trigger_kiro_collection(account_id):
     Lambda synchronously to populate the kiro_user_activity table for the test.
     """
     source_bucket = KIRO_SOURCE_BUCKETS.split(',')[0].strip()
+    ensure_source_bucket(source_bucket)
     now = time.gmtime()
     key = (
         f"kiro/AWSLogs/{account_id}/KiroLogs/user_report/{region}/"
@@ -537,6 +569,7 @@ def trigger_bedrock_collection(account_id):
     source_location = BEDROCK_SOURCE_BUCKETS.split(',')[0].strip()
     source_bucket, _, source_prefix = source_location.partition('/')
     source_prefix = source_prefix.rstrip('/')
+    ensure_source_bucket(source_bucket)
     now = datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     elapsed_seconds = max((now - day_start).total_seconds(), 100)
