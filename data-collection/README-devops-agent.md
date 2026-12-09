@@ -56,7 +56,7 @@ The module is stateless. Each run collects:
 - every task created within `TaskLookbackDays` (default 14), so status changes after creation are captured by re-collection;
 - older tasks that are still active (`PENDING_TRIAGE`, `PENDING_START`, `IN_PROGRESS`, `PENDING_CUSTOMER_APPROVAL`), at any age;
 - older tasks that were updated within `JournalLookbackDays`, so a task that finishes after it left `TaskLookbackDays` gets its final status and journal. `ListBacklogTasks` has no "updated after" filter, so the module lists the tasks created in the last 90 days and filters on `updatedAt`; a task older than 90 days that finishes is not refreshed;
-- journal records only for executions that are still running or were updated within `JournalLookbackDays` (default 3). Finished executions older than that were already captured by an earlier run;
+- journal records for executions that are still running or were updated within `JournalLookbackDays`. By default (`0`) this is the same window as `TaskLookbackDays`, so every collected task has its journal, including on the first run and after a pause in collection. A lower value reads fewer journals per run, but tasks that finished before that window when the module is first deployed, or while collection was paused, are collected without their journal and are not read later;
 - chats have no status or update timestamp, so the module reads their newest journal record first (`ListJournalRecords` with `limit=1, order=DESC`) and only reads the full journal when that record is inside `JournalLookbackDays`.
 
 Because the same task or record can be written more than once, the dashboard views keep the latest snapshot per key with `ROW_NUMBER() OVER (PARTITION BY <key> ORDER BY collection_time DESC)`. Query the views, not the raw tables, unless you want the collection history.
@@ -136,7 +136,7 @@ s3://{DestinationBucket}/
 | `RegionsInScope` | Comma-separated regions where Agent Spaces exist | Deployment region |
 | `Schedule` | EventBridge schedule expression (wired to `ScheduleFrequent` in the main stack) | `rate(1 day)` |
 | `TaskLookbackDays` | Re-collect tasks created within this many days (1–90). Older tasks are also re-collected while active or after they change | `14` |
-| `JournalLookbackDays` | Fetch journals for executions running or updated within this many days (1–90). Must be ≥ the collection interval | `3` |
+| `JournalLookbackDays` | Fetch journals for executions running or updated within this many days (0–90). `0` uses `TaskLookbackDays`. If set, it must be ≥ the collection interval | `0` |
 | `IncludeMessageText` | `yes` stores truncated free text (see [Data stored](#data-stored)); `no` writes those columns as null. Set through `DevOpsAgentIncludeMessageText` in the main stack | `yes` |
 | `Boto3LayerArn` | CID Boto3 Lambda layer. Required until the Lambda runtime's bundled boto3 includes the `devops-agent` service | Set by the main stack |
 | `DatabaseName` | Athena database | `optimization_data` |

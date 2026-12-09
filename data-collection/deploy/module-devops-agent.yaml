@@ -116,9 +116,9 @@ Parameters:
     MaxValue: 90
   JournalLookbackDays:
     Type: Number
-    Description: Fetch journal records for executions that are still running or were updated within this many days. Must be at least the collection interval.
-    Default: 3
-    MinValue: 1
+    Description: Fetch journal records for executions that are still running or were updated within this many days. 0 uses TaskLookbackDays, so every collected task has its journal. A lower value saves API calls, but tasks that finished before this window when the module is first deployed, or while collection was paused, are collected without their journal. If set, it must be at least the collection interval.
+    Default: 0
+    MinValue: 0
     MaxValue: 90
   IncludeMessageText:
     Type: String
@@ -237,7 +237,7 @@ Resources:
           ROLE_NAME = os.environ["ROLENAME"]
           REGIONS = [r.strip() for r in os.environ.get("REGIONS", "us-east-1").split(",") if r.strip()]
           TASK_LOOKBACK_DAYS = int(os.environ.get("TASK_LOOKBACK_DAYS", "14"))
-          JOURNAL_LOOKBACK_DAYS = int(os.environ.get("JOURNAL_LOOKBACK_DAYS", "3"))
+          JOURNAL_LOOKBACK_DAYS = int(os.environ.get("JOURNAL_LOOKBACK_DAYS", "0")) or TASK_LOOKBACK_DAYS  # 0 = same window as tasks
           INCLUDE_MESSAGE_TEXT = os.environ.get("INCLUDE_MESSAGE_TEXT", "yes").lower() == "yes"
           MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "8"))
           TIME_RESERVE_MS = int(os.environ.get("TIME_RESERVE_MS", "90000"))  # stop collecting when less remains
@@ -588,7 +588,9 @@ Resources:
 
           def needs_journal(task, primary, cutoff):
               """ Fetch the journal for executions that are still running or changed recently.
-              Finished executions older than the journal lookback were already captured by a previous run.
+              By default the journal lookback equals the task lookback, so every collected task has its journal, also on
+              the first run. With a shorter journal lookback, finished executions older than it are skipped on the
+              assumption that a previous run captured them.
               """
               status = (task.get("status") or "").upper()
               exec_status = ((primary or {}).get("executionStatus") or "").upper()
@@ -918,7 +920,7 @@ Resources:
 
           def chat_changed_since(client, sid, eid, cutoff):
               """ Chats have no status or updatedAt to check before reading them. Peek at the newest journal record instead:
-              a chat whose last record is older than the journal lookback was already captured by a previous run. """
+              a chat whose last record is older than the journal lookback is outside the collection window. """
               try:
                   newest = client.list_journal_records(agentSpaceId=sid, executionId=eid, limit=1, order="DESC").get("records") or []
               except Exception:  # pylint: disable=broad-exception-caught
