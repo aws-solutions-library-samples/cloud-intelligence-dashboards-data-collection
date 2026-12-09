@@ -12,6 +12,7 @@ You can test this lab in a dedicated account that preferably has the following a
 * At least one custom AMI created from one of the snapshots
 * Activated Enterprise Support (for TA module)
 * An RDS cluster or single instance
+* An AWS Backup plan with at least one completed backup job, and [cross-account monitoring](https://docs.aws.amazon.com/aws-backup/latest/devguide/manage-cross-account.html#enable-cross-account) enabled in the management account (for the Backup module)
 * An ECS cluster with one service deployed ([wordpress](https://aws.amazon.com/blogs/containers/running-wordpress-amazon-ecs-fargate-ecs/) will work fine)
 * A TransitGateway with at least one attachment
 * AWS Organization with trusted access enabled (see [Activate trusted access with AWS Organizations](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-activate-trusted-access.html))

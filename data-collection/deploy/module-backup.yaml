@@ -55,6 +55,10 @@ Parameters:
     Type: CommaDelimitedList
     Default: BackupJobs, RestoreJobs, CopyJobs
     Description: Objects for pulling backup data
+  RegionsInScope:
+    Type: String
+    Description: "Comma Delimited list of AWS regions from which backup, copy and restore jobs will be collected. Example: us-east-1,eu-west-1. In the aws partition us-east-1 is always included (backward compatibility)."
+    Default: "us-east-1"
 
 Mappings:
   ServicesMap:
@@ -142,6 +146,8 @@ Resources:
           from datetime import date, timedelta, datetime
 
           import boto3
+          from botocore.config import Config
+          from botocore.exceptions import ClientError, EndpointConnectionError
 
           logger = logging.getLogger()
           logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'INFO').upper(), logging.INFO))
@@ -149,7 +155,12 @@ Resources:
           BUCKET_NAME = os.environ['BUCKET_NAME']
           ROLENAME = os.environ['ROLENAME']
           PREFIX = os.environ['PREFIX']
+          REGIONS = [r.strip() for r in os.environ.get('REGIONS', 'us-east-1').split(',') if r.strip()]
           TMP_FILE = "/tmp/data.json"
+          LEGACY_REGION = 'us-east-1' # files written before multi-region collection have no region in their name
+          UPLOAD_RESERVE_MS = 90 * 1000 # time kept for the last upload before the Lambda timeout
+          REGION_SKIP_CODES = ('UnrecognizedClientException', 'InvalidClientTokenId', 'RegionDisabledException', 'AuthFailure')
+          CLIENT_CONFIG = Config(connect_timeout=10, read_timeout=60, retries={'max_attempts': 10, 'mode': 'adaptive'})
 
           def to_json(obj):
               """json helper for date, time and data"""
@@ -157,16 +168,16 @@ Resources:
                   return obj.isoformat() if isinstance(obj, (date, datetime)) else None
               return json.dumps(obj, default=_date_transformer)
 
-          def store_to_s3(records, path):
-              """ Upload records to s3 """
+          def store_to_s3(records, path, region):
+              """ Upload records of one region to s3 (one file per region and day) """
               count = 0
               with open(TMP_FILE, "w", encoding='utf-8') as json_file:
                   for count, record in enumerate(records, start=1):
                       json_file.write(to_json(record) + '\n')
               if not count:
-                  logger.info(f"No records for {path}")
+                  logger.info(f"No records for {path} in {region}")
                   return count
-              key = date.today().strftime(f"{path}/year=%Y/month=%m/day=%d/%Y-%m-%d.json")
+              key = date.today().strftime(f"{path}/year=%Y/month=%m/day=%d/{region}-%Y-%m-%d.json")
               boto3.client('s3').upload_file(TMP_FILE, BUCKET_NAME, key)
               logger.info(f'Uploaded {count} records to s3://{BUCKET_NAME}/{key}')
               return count
@@ -186,8 +197,13 @@ Resources:
                       res[new_key] = value
               return res
 
-          def last_updated_date(s3_path, max_days=30):
-              ''' Returns the latest time any object under the path has been modified or last x days '''
+          def object_region(key):
+              ''' Region of a data file: <region>-YYYY-MM-DD.json, or the legacy region for YYYY-MM-DD.json '''
+              name = key.rsplit('/', 1)[-1]
+              return name[:-len('-YYYY-MM-DD.json')] if len(name) > len('YYYY-MM-DD.json') else LEGACY_REGION
+
+          def last_updated_date(s3_path, region, max_days=30):
+              ''' Returns the latest time any object of the region under the path has been modified or last x days '''
               start_date = datetime.now().date() - timedelta(days=max_days)
               s3_content_iterator = iterate_paginated_results(
                   client=boto3.client('s3'),
@@ -195,12 +211,29 @@ Resources:
                   params=dict(Bucket=BUCKET_NAME, Prefix=s3_path), #pylint: disable=R1735
                   search='Contents',
               )
-              s3_content_iterator = filter(lambda x: x is not None, s3_content_iterator)
+              s3_content_iterator = filter(lambda x: x is not None and object_region(x['Key']) == region, s3_content_iterator)
               dates_iterator = map(lambda obj: obj['LastModified'].date(), s3_content_iterator)
               return max(itertools.chain([start_date], dates_iterator))
 
-          def lambda_handler(event, context): #pylint: disable=unused-argument
-              """ this lambda collects backup copy and restore jobs
+          def regions_in_scope(partition):
+              ''' RegionsInScope; us-east-1 is kept in the aws partition because the module collected only us-east-1 before '''
+              regions = list(dict.fromkeys(REGIONS))
+              if partition == 'aws' and LEGACY_REGION not in regions:
+                  regions.insert(0, LEGACY_REGION)
+              return regions
+
+          class DeadlineReached(Exception):
+              ''' Raised when the Lambda must stop to upload what it has before the timeout '''
+
+          def paginate_with_deadline(client, function, search, params, context):
+              ''' Like iterate_paginated_results, but checks the remaining time before every page '''
+              for page in client.get_paginator(function).paginate(**params):
+                  yield from page.get(search, [])
+                  if context.get_remaining_time_in_millis() < UPLOAD_RESERVE_MS:
+                      raise DeadlineReached()
+
+          def lambda_handler(event, context):
+              """ this lambda collects backup copy and restore jobs of every region in scope
               and must be called from the corresponding Step Function to orchestrate
               """
               logger.info(f"Event data: {event}")
@@ -220,49 +253,75 @@ Resources:
                   RoleArn=f"arn:{partition}:iam::{account_id}:role/{ROLENAME}",
                   RoleSessionName="cross_acct_lambda"
               )['Credentials']
-              backup = boto3.client(
-                  "backup",
-                  "us-east-1",     #FIXME: what about other regions?
-                  aws_access_key_id=creds['AccessKeyId'],
-                  aws_secret_access_key=creds['SecretAccessKey'],
-                  aws_session_token=creds['SessionToken'],
-              )
               s3_prefix = f'{PREFIX}/{PREFIX}-{name}-data/payer_id={payer_id}'
-              start_date = last_updated_date(s3_prefix)
               end_date = datetime.now().date()
-              data_iterator = iterate_paginated_results(
-                  client=backup,
-                  function='list_' + name.replace("-", "_"), # ex: copy-jobs -> list_copy_jobs
-                  search=name.title().replace("-", ""),      # ex: copy-jobs -> CopyJobs
-                  params=dict( #pylint: disable=R1735
-                      ByCompleteAfter=str(start_date),
-                      ByCompleteBefore=str(end_date),
-                      ByAccountId='*',
-                  ),
-              )
-              flatten_data_iterator = map(flatten_dict, data_iterator)
-              count = 0
-              try:
-                  count = store_to_s3(flatten_data_iterator, s3_prefix)
-              except backup.exceptions.ClientError as exc:
-                  if 'Insufficient privileges to perform this action.' in str(exc):
-                      raise Exception(
-                        'You need to activate cross account jobs monitoring '
-                        'https://docs.aws.amazon.com/aws-backup/latest/devguide/manage-cross-account.html#enable-cross-account'
-                      ) from exc #pylint: disable=broad-exception-raised
-                  raise
-
-              return f"Recorded {count}"
+              result = {'records': 0, 'regions_collected': [], 'regions_unsupported': [], 'regions_deferred': [], 'errors': []}
+              regions = regions_in_scope(partition)
+              for index, backup_region in enumerate(regions):
+                  if context.get_remaining_time_in_millis() < UPLOAD_RESERVE_MS:
+                      result['regions_deferred'] = regions[index:] # collected by the next run (start date is per region)
+                      break
+                  backup = boto3.client(
+                      "backup",
+                      backup_region,
+                      aws_access_key_id=creds['AccessKeyId'],
+                      aws_secret_access_key=creds['SecretAccessKey'],
+                      aws_session_token=creds['SessionToken'],
+                      config=CLIENT_CONFIG,
+                  )
+                  start_date = last_updated_date(s3_prefix, backup_region)
+                  records = []
+                  try:
+                      records = list(map(flatten_dict, paginate_with_deadline(
+                          client=backup,
+                          function='list_' + name.replace("-", "_"), # ex: copy-jobs -> list_copy_jobs
+                          search=name.title().replace("-", ""),      # ex: copy-jobs -> CopyJobs
+                          params=dict( #pylint: disable=R1735
+                              ByCompleteAfter=str(start_date),
+                              ByCompleteBefore=str(end_date),
+                              ByAccountId='*',
+                          ),
+                          context=context,
+                      )))
+                  except DeadlineReached:
+                      logger.warning(f'Time budget reached in {backup_region}: {name} of this region are collected by the next run')
+                      result['regions_deferred'] = regions[index:]
+                      break
+                  except EndpointConnectionError:
+                      logger.warning(f'AWS Backup is not available in {backup_region}. Skipping.')
+                      result['regions_unsupported'].append(backup_region)
+                      continue
+                  except ClientError as exc:
+                      code = exc.response['Error']['Code']
+                      if code in REGION_SKIP_CODES:
+                          logger.warning(f'Region {backup_region} is not enabled ({code}). Skipping.')
+                          result['regions_unsupported'].append(backup_region)
+                          continue
+                      if 'Insufficient privileges to perform this action.' in str(exc):
+                          raise Exception( #pylint: disable=broad-exception-raised
+                            'You need to activate cross account jobs monitoring '
+                            'https://docs.aws.amazon.com/aws-backup/latest/devguide/manage-cross-account.html#enable-cross-account'
+                          ) from exc
+                      logger.error(f'{name} in {backup_region}: {exc}')
+                      result['errors'].append(f'{backup_region}: {code}')
+                      continue
+                  result['records'] += store_to_s3(records, s3_prefix, backup_region) # S3 / KMS errors raise: data would be lost
+                  result['regions_collected'].append(backup_region)
+              if result['errors'] and not result['regions_collected']:
+                  raise Exception(f"{name} of account {account_id}: nothing collected, errors: {result['errors']}") #pylint: disable=broad-exception-raised
+              logger.info(f'Result: {result}')
+              return result
 
       Handler: "index.lambda_handler"
       MemorySize: 2688
-      Timeout: 600
+      Timeout: 900
       Role: !GetAtt LambdaRole.Arn
       Environment:
         Variables:
           BUCKET_NAME: !Ref DestinationBucket
           PREFIX: !Ref CFDataName
           ROLENAME: !Ref ManagementRoleName
+          REGIONS: !Ref RegionsInScope
     Metadata:
       cfn_nag:
         rules_to_suppress:
@@ -297,15 +356,10 @@ Resources:
                   Fn::Sub:
                     - "s3://${DestinationBucket}/${CFDataName}/${CFDataName}-${path}-data/"
                     - path: !FindInMap [ServicesMap, !Ref AwsObject, path]
-          Configuration: |
-            {
-              "Version": 1.0,
-              "CrawlerOutput": {
-                "Partitions": {
-                  "AddOrUpdateBehavior": "InheritFromTable"
-                }
-              }
-            }
+          Configuration: '{"Version":1.0,"Grouping":{"TableGroupingPolicy":"CombineCompatibleSchemas"},"CrawlerOutput":{"Partitions":{"AddOrUpdateBehavior":"InheritFromTable"},"Tables":{"TableThreshold":1,"AddOrUpdateBehavior":"MergeNewColumns"}}}'
+          SchemaChangePolicy:
+            UpdateBehavior: UPDATE_IN_DATABASE
+            DeleteBehavior: LOG
       'StepFunction${AwsObject}':
         Type: AWS::StepFunctions::StateMachine
         Properties:

@@ -38,7 +38,7 @@ import time
 import pytest
 import boto3
 
-from utils import athena_query
+from utils import athena_query, PREFIX
 
 from utils import create_case, trigger_collection, get_case_data, clean_bucket
 
@@ -131,6 +131,23 @@ def test_workspaces_metrics_data(athena):
 def test_transit_gateway_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."transit_gateway_data" LIMIT 10;')
     assert len(data) > 0, 'transit_gateway_data is empty'
+
+def test_backup_backup_jobs_data(athena):
+    """ Needs at least one completed AWS Backup job in the test organization (see data-collection/CONTRIBUTING.md).
+    Jobs are collected from every region in RegionsInScope (plus us-east-1); each data file name starts with its region.
+    """
+    data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."backup_backup_jobs_data" LIMIT 10;')
+    assert len(data) > 0, 'backup_backup_jobs_data is empty'
+
+def test_backup_crawler_keeps_existing_columns():
+    """ The backup crawlers must use the schema-safe config (MergeNewColumns): a crawl over files without an optional
+    field (e.g. restore jobs without StatusMessage) must not drop that column from the table.
+    """
+    glue = boto3.client('glue')
+    for obj in ('BackupJobs', 'RestoreJobs', 'CopyJobs'):
+        crawler = glue.get_crawler(Name=f'{PREFIX}backup-{obj}-Crawler')['Crawler']
+        assert '"AddOrUpdateBehavior":"MergeNewColumns"' in crawler['Configuration'].replace(' ', ''), f'{obj} crawler can drop columns'
+        assert crawler['SchemaChangePolicy']['DeleteBehavior'] == 'LOG', f'{obj} crawler can delete tables'
 
 def test_devops_agent_tables_exist_with_expected_columns(athena):
     """ The devops_agent tables can legitimately be empty: rows only appear when the test account uses
