@@ -255,7 +255,7 @@ partitions:
   `Cannot update Crawler while running` if that crawler is running, and the
   stack rolls back. Avoid touching crawlers you don't need to change, and
   mention it in the release notes for changes that touch many crawlers.
-- Test the upgrade path, not only a fresh install (§6.6).
+- Test the upgrade path, not only a fresh install (§6.7).
 
 ### 1.12 Customer Content in Collected Data
 
@@ -366,6 +366,17 @@ large child objects), design for the deadline:
   one part, not the whole account.
 - **Set client timeouts**: `Config(connect_timeout=10, read_timeout=60, retries={...})`,
   so one stuck call can't use the whole budget.
+- **Fit the retry budget inside the upload reserve.** The deadline check runs
+  between pages, so one page call can take up to
+  `max_attempts × (connect_timeout + read_timeout)`. With 10 adaptive attempts
+  and a 60 s read timeout that is several minutes, longer than a 90 s reserve.
+  Use 3–4 attempts and a read timeout of about 30 s, or reserve the worst case.
+- **Deferred work must make progress.** If a unit (a region, an account) is
+  discarded when the deadline hits, a unit that never fits in one run is
+  deferred on every run, and with a fixed order it blocks every unit after it.
+  Collect and upload in pieces smaller than one run (for example one day of
+  history at a time, so the start date moves forward), or start the next run
+  with the units deferred last time.
 - **Count what was deferred** (`tasks_deferred`, `regions_deferred`) and return
   it in the Lambda result. Document in the module README what the next run picks
   up and what is lost.
@@ -470,6 +481,12 @@ The custom pylint runner (`utils/pylint.py`) disables these checks for inline La
   ```
 - **Regions:** modules receive the main stack's `RegionsInScope`, which other
   modules share, so it can include regions where the service is not available.
+  Organization-wide APIs are still regional (for example AWS Backup
+  `ListBackupJobs` with `ByAccountId='*'` lists only that region's jobs), so
+  management-account modules loop over `RegionsInScope` too. Use the parameter
+  as given: don't add regions to it in one module (for example always adding
+  `us-east-1` for continuity); handle the upgrade path with a fallback for old
+  file names and an upgrade note ("add the region to `RegionsInScope` if …").
   Handle that per §2.7. Don't filter with `Session().get_available_regions()`:
   it returns an empty list for services missing from botocore's endpoint data,
   which includes new services such as `devops-agent`.
@@ -556,7 +573,16 @@ can legitimately be empty (for example, pending maintenance actions), say so in
 the test name or docstring and assert something that can fail, such as that the
 table exists with the expected columns.
 
-### 6.6 Test the upgrade path for changes to existing modules
+### 6.6 Unit-test pure helpers
+
+Integration tests don't exercise edge cases of window logic. Keep helpers that
+need no AWS call (parsing data file names, computing per-region start dates,
+capping lookback windows, region lists) as plain functions and test them with
+old and new file names, empty history and the window cap. State the window
+semantics (inclusive or exclusive end) in the module README, and make every
+README claim about overlaps or duplicates follow from them.
+
+### 6.7 Test the upgrade path for changes to existing modules
 
 `run-test-from-scratch.sh` covers a fresh install. When a change modifies
 existing tables, crawlers, or wiring, also test an in-place upgrade:
@@ -609,10 +635,15 @@ the section with detail):
       condition that silently skips the module (§1.10).
 - [ ] **Upgrade safety** — changes to existing column types or crawler
       configuration are called out in the release notes, and the in-place
-      upgrade was tested (§1.11, §6.6).
+      upgrade was tested (§1.11, §6.7).
 - [ ] **Time budget** — a Lambda that can run for minutes checks the deadline
       before every API page, doesn't leave a `with ThreadPoolExecutor` block
-      while workers run, and uploads before the timeout (§2.6).
+      while workers run, and uploads before the timeout; the retry budget
+      fits the upload reserve and deferred work makes progress (§2.6).
+- [ ] **Regions** — regional APIs, including organization-wide ones, loop over
+      `RegionsInScope` as given, without module-specific additions (§4).
+- [ ] **Unit tests** — window and file-name helpers have unit tests; README
+      claims match the window semantics (§6.6).
 - [ ] **Skip vs raise** — accounts and regions where the module isn't deployed,
       not enabled, or not available are skipped and counted; only data loss or
       "nothing collected" raises (§2.7).
