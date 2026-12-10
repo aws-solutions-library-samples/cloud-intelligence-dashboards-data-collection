@@ -56,7 +56,7 @@ Parameters:
     Description: ARN of a Lambda for Managing GlueTable
   AwsObjects:
     Type: CommaDelimitedList
-    Default: OpensearchDomains, ElasticacheClusters, RdsDbInstances, EBS, AMI, Snapshot, Ec2Instances, VpcInstances, RdsDbSnapshots, EKSClusters, LambdaFunctions, RdsDbClusters, WorkSpaces, NetworkInterfaces
+    Default: OpensearchDomains, ElasticacheClusters, RdsDbInstances, EBS, AMI, Snapshot, Ec2Instances, VpcInstances, RdsDbSnapshots, EKSClusters, LambdaFunctions, RdsDbClusters, WorkSpaces, NetworkInterfaces, DocdbInstances
     Description: Services for pulling price data
   DataBucketsKmsKeysArns:
     Type: String
@@ -1107,6 +1107,70 @@ Mappings:
               SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
           TableType: EXTERNAL_TABLE
 
+    DocdbInstances:
+      path: docdb-instances
+      collection: LINKED
+      table:
+        - Name: inventory_docdb_instances_data
+          Parameters: { "classification" : "json", "compressionType": "none" }
+          PartitionKeys:
+          - Name: payer_id
+            Type: string
+          - Name: year
+            Type: string
+          - Name: month
+            Type: string
+          - Name: day
+            Type: string
+          StorageDescriptor:
+            Columns:
+            - Name: dbinstanceidentifier
+              Type: string
+            - Name: dbinstancearn
+              Type: string
+            - Name: dbiresourceid
+              Type: string
+            - Name: dbclusteridentifier
+              Type: string
+            - Name: dbinstanceclass
+              Type: string
+            - Name: engine
+              Type: string
+            - Name: engineversion
+              Type: string
+            - Name: dbinstancestatus
+              Type: string
+            - Name: availabilityzone
+              Type: string
+            - Name: instancecreatetime
+              Type: string
+            - Name: promotiontier
+              Type: int
+            - Name: autominorversionupgrade
+              Type: boolean
+            - Name: preferredmaintenancewindow
+              Type: string
+            - Name: storageencrypted
+              Type: boolean
+            - Name: pendingmodifiedvalues
+              Type: string
+            - Name: vpcsecuritygroups
+              Type: string
+            - Name: accountid
+              Type: string
+            - Name: collection_date
+              Type: string
+            - Name: region
+              Type: string
+            InputFormat: org.apache.hadoop.mapred.TextInputFormat
+            Location: !Sub s3://${DestinationBucket}/inventory/inventory-docdb-instances-data/
+            OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+            SerdeInfo:
+              Parameters:
+                paths: DBInstanceIdentifier,DBInstanceArn,DbiResourceId,DBClusterIdentifier,DBInstanceClass,Engine,EngineVersion,DBInstanceStatus,AvailabilityZone,InstanceCreateTime,PromotionTier,AutoMinorVersionUpgrade,PreferredMaintenanceWindow,StorageEncrypted,PendingModifiedValues,VpcSecurityGroups,accountid,collection_date,region
+              SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+          TableType: EXTERNAL_TABLE
+
     WorkSpaces:
       path: workspaces
       collection: EUC # Specific for EUC
@@ -1571,6 +1635,14 @@ Resources:
                       service='ec2',
                       function_name='describe_network_interfaces',
                       obj_name='NetworkInterfaces[*]'
+                  ),
+                  # DocumentDB DescribeDBInstances shares the RDS/Neptune backend; the engine filter keeps only DocumentDB instances
+                  'docdb-instances': partial(
+                      paginated_scan,
+                      service='docdb',
+                      function_name='describe_db_instances',
+                      obj_name='DBInstances[*]',
+                      params={'Filters': [{'Name': 'engine', 'Values': ['docdb']}]}
                   ),
               }
               account = account if isinstance(account, dict) else json.loads(account)

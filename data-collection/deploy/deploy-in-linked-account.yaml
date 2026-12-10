@@ -279,6 +279,12 @@ Resources:
               - "rds:DescribeDBClusterSnapshots"
             Resource:
               - !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:cluster-snapshot:*"          
+          # Amazon DocumentDB: the docdb API is authorized with rds: actions (shared backend). Duplicated from the RDS statement on purpose so the DocumentDB dependency stays explicit
+          - Sid: "DocumentDBInventory"
+            Effect: "Allow"
+            Action:
+              - "rds:DescribeDBInstances"
+            Resource: !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:db:*"
           - Effect: "Allow"
             Action:
               - "es:DescribeDomain"
