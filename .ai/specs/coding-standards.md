@@ -281,6 +281,30 @@ module stores.
 - **Note that the switch is not retroactive.** Changing it affects new
   collections only; the README should say how to remove files already stored.
 
+### 1.13 Module Catalog (`Metadata.CidModules`)
+
+`deploy-data-collection.yaml` carries a `Metadata.CidModules` block: the module
+catalog that `cid-cmd dc-*` reads to list, deploy, update and delete modules.
+CloudFormation ignores it. Every `Include<X>Module` parameter needs exactly one
+entry, keyed by a kebab-case module id (normally the template name without
+`module-`):
+
+```yaml
+Metadata:
+  CidModules:
+    rds:     {include: IncludeRDSModule, requires: [inventory, reference]}
+    bedrock: {include: IncludeBedrockModule, companions: [BedrockSourceBuckets]}
+```
+
+- `include` (required): the `Include<X>Module` parameter.
+- `requires`: module ids that must also be `yes`. Mirror every `Rules:` dependency (§1.10).
+- `companions`: parent parameters the CLI asks for when the module is switched on.
+- `support-plan: business`: the API needs Business Support+ or higher.
+- The nested stack and template are derived from the `Deploy<X>` condition, and the
+  read-permission flag from the same-named parameter in
+  `deploy-data-read-permissions.yaml`. Don't repeat them in the entry.
+- Check it with `python3 data-collection/utils/check_cid_modules.py` (runs in CI).
+
 ---
 
 ## 2. Inline Lambda Functions (Python)
@@ -633,6 +657,10 @@ the section with detail):
 - [ ] **Module dependencies** — dependencies on other modules are enforced with
       a `Rules:` assertion and stated in the parameter description, not by a
       condition that silently skips the module (§1.10).
+- [ ] **Module catalog** — the new `Include…Module` parameter has a
+      `Metadata.CidModules` entry (`requires` mirrors any `Rules:` dependency,
+      `companions` lists the module's parent parameters), and
+      `check_cid_modules.py` passes (§1.13).
 - [ ] **Upgrade safety** — changes to existing column types or crawler
       configuration are called out in the release notes, and the in-place
       upgrade was tested (§1.11, §6.7).

@@ -150,6 +150,43 @@ Metadata:
         default: 'Bedrock Source Locations (comma-separated)'
       DevOpsAgentIncludeMessageText:
         default: 'DevOps Agent: store message and finding text'
+  # Machine-readable module catalog for `cid-cmd dc-*` (ignored by CloudFormation).
+  # One entry per Include<X>Module parameter. The key is the CLI module id.
+  # The nested stack and template are derived from the Deploy<X> condition, so list
+  # only what can't be derived:
+  #   include:      the Include<X>Module parameter (required)
+  #   requires:     module ids that must also be 'yes' (mirror any CFN Rule)
+  #   companions:   parent parameters to ask for when the module is switched on
+  #   support-plan: 'business' when the API needs Business Support+ or higher
+  # Read permissions: a parameter with the same name in deploy-data-read-permissions.yaml.
+  CidModules:
+    trusted-advisor:            {include: IncludeTAModule, support-plan: business}
+    rightsizing:                {include: IncludeRightsizingModule}
+    cost-anomaly:               {include: IncludeCostAnomalyModule}
+    support-cases:              {include: IncludeSupportCasesModule, support-plan: business}
+    inventory:                  {include: IncludeInventoryCollectorModule, companions: [EUCAccountIDs]}
+    compute-optimizer:          {include: IncludeComputeOptimizerModule}
+    ecs-chargeback:             {include: IncludeECSChargebackModule}
+    rds-usage:                  {include: IncludeRDSUtilizationModule}
+    workspaces-metrics:         {include: IncludeEUCUtilizationModule, companions: [EUCAccountIDs]}
+    organization:               {include: IncludeOrgDataModule}
+    budgets:                    {include: IncludeBudgetsModule}
+    transit-gateway:            {include: IncludeTransitGatewayModule}
+    backup:                     {include: IncludeBackupModule}
+    aws-feeds:                  {include: IncludeAWSFeedsModule}
+    isv-feeds:                  {include: IncludeISVFeedsModule}
+    health-events:              {include: IncludeHealthEventsModule, support-plan: business}
+    license-manager:            {include: IncludeLicenseManagerModule}
+    quicksight:                 {include: IncludeQuickSightModule}
+    service-quotas:             {include: IncludeServiceQuotasModule}
+    resilience-hub:             {include: IncludeResilienceHubModule}
+    marketplace:                {include: IncludeMarketplaceModule}
+    kiro-user-activity:         {include: IncludeKiroUserActivityModule, companions: [KiroSourceBuckets, KiroSourceBucketsKmsKeyArns]}
+    bedrock:                    {include: IncludeBedrockModule, companions: [BedrockSourceBuckets]}
+    identity-center:            {include: IncludeIdentityCenterModule}
+    reference:                  {include: IncludeReferenceModule}
+    rds:                        {include: IncludeRDSModule, requires: [inventory, reference]}
+    devops-agent:               {include: IncludeDevOpsAgentModule, companions: [DevOpsAgentIncludeMessageText]}
 
 Mappings:
   RegionMap:

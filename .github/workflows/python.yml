@@ -23,3 +23,7 @@ jobs:
       - name: Pylint all
         run: |
           python utils/pylint.py
+      - name: Check module catalog (Metadata.CidModules)
+        run: |
+          pip install pyyaml
+          python data-collection/utils/check_cid_modules.py
