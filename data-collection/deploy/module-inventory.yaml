@@ -56,7 +56,7 @@ Parameters:
     Description: ARN of a Lambda for Managing GlueTable
   AwsObjects:
     Type: CommaDelimitedList
-    Default: OpensearchDomains, ElasticacheClusters, RdsDbInstances, EBS, AMI, Snapshot, Ec2Instances, VpcInstances, RdsDbSnapshots, EKSClusters, LambdaFunctions, RdsDbClusters, WorkSpaces, NetworkInterfaces, DocdbClusters, DocdbInstances
+    Default: OpensearchDomains, ElasticacheClusters, RdsDbInstances, EBS, AMI, Snapshot, Ec2Instances, VpcInstances, RdsDbSnapshots, EKSClusters, LambdaFunctions, RdsDbClusters, WorkSpaces, NetworkInterfaces, DocdbInstances
     Description: Services for pulling price data
   DataBucketsKmsKeysArns:
     Type: String
@@ -1107,72 +1107,6 @@ Mappings:
               SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
           TableType: EXTERNAL_TABLE
 
-    DocdbClusters:
-      path: docdb-clusters
-      collection: LINKED
-      table:
-        - Name: inventory_docdb_clusters_data
-          Parameters: { "classification" : "json", "compressionType": "none" }
-          PartitionKeys:
-          - Name: payer_id
-            Type: string
-          - Name: year
-            Type: string
-          - Name: month
-            Type: string
-          - Name: day
-            Type: string
-          StorageDescriptor:
-            Columns:
-            - Name: dbclusteridentifier
-              Type: string
-            - Name: dbclusterarn
-              Type: string
-            - Name: dbclusterresourceid
-              Type: string
-            - Name: engine
-              Type: string
-            - Name: engineversion
-              Type: string
-            - Name: status
-              Type: string
-            - Name: multiaz
-              Type: boolean
-            - Name: storagetype
-              Type: string
-            - Name: storageencrypted
-              Type: boolean
-            - Name: clustercreatetime
-              Type: string
-            - Name: dbclusterparametergroup
-              Type: string
-            - Name: dbsubnetgroup
-              Type: string
-            - Name: deletionprotection
-              Type: boolean
-            - Name: dbclustermembers
-              Type: string
-            - Name: vpcsecuritygroups
-              Type: string
-            - Name: availabilityzones
-              Type: string
-            - Name: enabledcloudwatchlogsexports
-              Type: string
-            - Name: accountid
-              Type: string
-            - Name: collection_date
-              Type: string
-            - Name: region
-              Type: string
-            InputFormat: org.apache.hadoop.mapred.TextInputFormat
-            Location: !Sub s3://${DestinationBucket}/inventory/inventory-docdb-clusters-data/
-            OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
-            SerdeInfo:
-              Parameters:
-                paths: DBClusterIdentifier,DBClusterArn,DbClusterResourceId,Engine,EngineVersion,Status,MultiAZ,StorageType,StorageEncrypted,ClusterCreateTime,DBClusterParameterGroup,DBSubnetGroup,DeletionProtection,DBClusterMembers,VpcSecurityGroups,AvailabilityZones,EnabledCloudwatchLogsExports,accountid,collection_date,region
-              SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
-          TableType: EXTERNAL_TABLE
-
     DocdbInstances:
       path: docdb-instances
       collection: LINKED
@@ -1702,14 +1636,7 @@ Resources:
                       function_name='describe_network_interfaces',
                       obj_name='NetworkInterfaces[*]'
                   ),
-                  # DocumentDB Describe APIs share the RDS/Neptune backend; the engine filter keeps only DocumentDB resources
-                  'docdb-clusters': partial(
-                      paginated_scan,
-                      service='docdb',
-                      function_name='describe_db_clusters',
-                      obj_name='DBClusters[*]',
-                      params={'Filters': [{'Name': 'engine', 'Values': ['docdb']}]}
-                  ),
+                  # DocumentDB DescribeDBInstances shares the RDS/Neptune backend; the engine filter keeps only DocumentDB instances
                   'docdb-instances': partial(
                       paginated_scan,
                       service='docdb',
