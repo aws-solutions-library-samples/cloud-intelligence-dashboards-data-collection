@@ -285,7 +285,8 @@ Resources:
           REGIONS = [r.strip() for r in os.environ['REGIONS'].split(',') if r]
           PARALLEL_WORKERS = 5
           UTILIZATION_REPORT_POLL_INTERVAL = 3  # seconds between polls
-          UTILIZATION_REPORT_MAX_POLLS = 20      # max ~60s wait
+          UTILIZATION_REPORT_MAX_WAIT = 600  # seconds from report start; the report builds while quotas are listed
+          LAMBDA_TIME_RESERVE = 90  # seconds kept free before the Lambda timeout to merge and upload
 
           config = Config(retries={'mode': 'adaptive', 'max_attempts': 10})
           logger = logging.getLogger(__name__)
@@ -309,7 +310,8 @@ Resources:
                   logger.info(f"Service filter active: {services_filter}")
 
               try:
-                  main(account, ROLE_NAME, MODULE_NAME, BUCKET, regions, services_filter)
+                  deadline = time.time() + context.get_remaining_time_in_millis() / 1000 - LAMBDA_TIME_RESERVE
+                  main(account, ROLE_NAME, MODULE_NAME, BUCKET, regions, services_filter, deadline)
               except Exception as exc: #pylint: disable=broad-exception-caught
                   logger.error(f'Error in account {account}: {exc}')
                   raise
@@ -331,15 +333,25 @@ Resources:
           def to_json(obj):
               return json.dumps(obj, default=lambda x: x.isoformat() if isinstance(x, (date, datetime)) else None)
 
-          def get_utilization_report(client):
-              """Starts a quota utilization report and polls until complete.
-              Returns a dict keyed by 'ServiceCode:QuotaCode' with utilization info."""
+          def start_utilization_report(client):
+              """Starts a quota utilization report. Returns the report id, or None if it could not be started."""
               logger.info("Starting quota utilization report")
-              response = client.start_quota_utilization_report()
+              try:
+                  response = client.start_quota_utilization_report()
+              except Exception as e: #pylint: disable=broad-exception-caught
+                  logger.error(f"Could not start utilization report: {e}")
+                  return None
               report_id = response['ReportId']
               logger.info(f"Utilization report started: {report_id} (status={response['Status']})")
+              return report_id
 
-              for attempt in range(UTILIZATION_REPORT_MAX_POLLS):
+          def get_utilization_report(client, report_id, started_at, deadline=None):
+              """Polls a started report until it completes, UTILIZATION_REPORT_MAX_WAIT seconds have passed since it started,
+              or the Lambda deadline (timeout minus LAMBDA_TIME_RESERVE) is reached, whichever comes first.
+              Returns a dict keyed by 'ServiceCode:QuotaCode' with utilization info."""
+              if not report_id:
+                  return {}
+              while True:
                   result = client.get_quota_utilization_report(ReportId=report_id)
                   status = result['Status']
                   if status == 'COMPLETED':
@@ -348,11 +360,15 @@ Resources:
                   if status == 'FAILED':
                       logger.error(f"Report {report_id} failed: {result.get('ErrorCode')} - {result.get('ErrorMessage')}")
                       return {}
-                  logger.debug(f"Report {report_id} status={status}, waiting {UTILIZATION_REPORT_POLL_INTERVAL}s (attempt {attempt+1}/{UTILIZATION_REPORT_MAX_POLLS})")
+                  waited = time.time() - started_at
+                  if waited >= UTILIZATION_REPORT_MAX_WAIT:
+                      logger.error(f"Report {report_id} did not complete within {UTILIZATION_REPORT_MAX_WAIT}s")
+                      return {}
+                  if deadline and time.time() + UTILIZATION_REPORT_POLL_INTERVAL >= deadline:
+                      logger.error(f"Report {report_id} not complete after {waited:.0f}s; stopped waiting to leave time for the upload before the Lambda timeout")
+                      return {}
+                  logger.debug(f"Report {report_id} status={status}, waited {waited:.0f}s, waiting {UTILIZATION_REPORT_POLL_INTERVAL}s more")
                   time.sleep(UTILIZATION_REPORT_POLL_INTERVAL)
-              else:
-                  logger.error(f"Report {report_id} did not complete within timeout")
-                  return {}
 
               # Paginate all results
               utilization = {}
@@ -449,7 +465,7 @@ Resources:
           REGION_WORKERS = 4  # process up to 4 regions concurrently
 
           def collect_region(args):
-              region, account_id, payer_id, session, module_name, bucket, collection_date, services_filter = args
+              region, account_id, payer_id, session, module_name, bucket, collection_date, services_filter, deadline = args
               s3_client = boto3.client("s3")
               logger.info(f"Processing account {account_id} in region {region}")
               try:
@@ -470,8 +486,9 @@ Resources:
                       )
                       logger.info(f"Uploaded {len(quota_history)} history records for {region}")
 
-                  # 2. Native utilization report (replaces CloudWatch)
-                  utilization = get_utilization_report(sq_client)
+                  # 2. Start the native utilization report; AWS builds it while we list quotas below
+                  report_started_at = time.time()
+                  report_id = start_utilization_report(sq_client)
 
                   # 3. Full quota list via ListServices + ListServiceQuotas (parallel)
                   services = get_all_services(sq_client)
@@ -485,6 +502,9 @@ Resources:
                       for result in executor.map(process_service_worker, service_args):
                           all_quotas.extend(result)
                   logger.info(f"Collected {len(all_quotas)} total quotas across all services in {region}")
+
+                  # 3b. Collect the utilization report (waits only for whatever time is left)
+                  utilization = get_utilization_report(sq_client, report_id, report_started_at, deadline)
 
                   # 4. Enrich: merge quota list with native utilization data
                   seen = {}
@@ -509,7 +529,7 @@ Resources:
               except Exception as e: #pylint: disable=broad-exception-caught
                   logger.error(f"Error processing region {region} for account {account_id}: {e}")
 
-          def main(account, role_name, module_name, bucket, regions, services_filter=None):
+          def main(account, role_name, module_name, bucket, regions, services_filter=None, deadline=None):
               s3_client = boto3.client("s3") #pylint: disable=unused-variable
               account_id = account["account_id"]
               payer_id = account["payer_id"]
@@ -521,7 +541,7 @@ Resources:
               regions = account_regions if account_regions else regions
 
               # Process regions in parallel (up to REGION_WORKERS concurrently)
-              region_args = [(r, account_id, payer_id, session, module_name, bucket, collection_date, services_filter) for r in regions]
+              region_args = [(r, account_id, payer_id, session, module_name, bucket, collection_date, services_filter, deadline) for r in regions]
               with concurrent.futures.ThreadPoolExecutor(max_workers=REGION_WORKERS) as executor:
                   list(executor.map(collect_region, region_args))
 
