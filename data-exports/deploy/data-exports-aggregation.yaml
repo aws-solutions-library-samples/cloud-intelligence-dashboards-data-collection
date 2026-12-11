@@ -20,6 +20,7 @@ Metadata:
           default: "Parameters needed in Destination (Data Collection) Account only"
         Parameters:
           - SourceAccountIds
+          - DataExportsBucketEncryption
       -
         Label:
           default: "Technical Parameters. Please do not change."
@@ -49,6 +50,8 @@ Metadata:
         default: "Resource Prefix"
       SourceAccountIds:
         default: "Source Account Ids (Comma separated list)"
+      DataExportsBucketEncryption:
+        default: "Default encryption of the destination bucket"
       EnableSCAD:
         default: "Enable Split Cost Allocation Data (SCAD) in CUR 2.0"
       EnableIAMPrincipalData:
@@ -113,6 +116,11 @@ Parameters:
     AllowedPattern: "^((\\d{12})\\,?)*$"
     Default: ''
     Description: "Ex:  12345678912,98745612312,.... If you install all in the same account (Source=Destination) please put Destination Account Id first in the list. "
+  DataExportsBucketEncryption:
+    Type: String
+    Description: "Default encryption of the destination bucket: SSE-S3 (AES256), or SSE-KMS with the AWS managed key (aws/s3), for example for AWS Control Tower control CT.S3.PR.10. The local bucket stays SSE-S3."
+    AllowedValues: ["SSE-S3", "SSE-KMS"]
+    Default: "SSE-S3"
 
   ##
   # Technical params
@@ -205,6 +213,7 @@ Conditions:
   ManageCarbon: !Equals [!Ref ManageCarbon, "yes"]
   EnableSCAD: !Equals [!Ref EnableSCAD, 'yes']
   LegacyLocalBucket: !Equals [!Ref LegacyLocalBucket, 'yes']
+  DataExportsBucketSseKms: !Equals [!Ref DataExportsBucketEncryption, 'SSE-KMS']
   AcceptReplication: !Or [!Condition LegacyLocalBucket, !Equals [!Ref AcceptReplicationFromSources, 'yes']]
   NonEmptySecondaryDestinationBucket: !Not [ !Equals [ !Ref SecondaryDestinationBucket, ''] ]
   EnableIAMPrincipalData: !Equals [!Ref EnableIAMPrincipalData, 'yes']
@@ -305,11 +314,16 @@ Resources:
 
       BucketEncryption:
         ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault:
-              SSEAlgorithm: AES256 ## Use AWS managed KMS
-              ## If you need Customer managed KMS key, yoy can do that using following parameters:
-              # SSEAlgorithm: aws:kms
-              # KMSMasterKeyID: "REPLACE_WITH_YOUR_KEY_ARN"
+          - !If
+            - DataExportsBucketSseKms
+            - BucketKeyEnabled: true
+              ServerSideEncryptionByDefault:
+                SSEAlgorithm: aws:kms
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256 ## Use AWS managed KMS
+                ## If you need Customer managed KMS key, yoy can do that using following parameters:
+                # SSEAlgorithm: aws:kms
+                # KMSMasterKeyID: "REPLACE_WITH_YOUR_KEY_ARN"
       AccessControl: BucketOwnerFullControl
       OwnershipControls:
         Rules:
