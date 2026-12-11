@@ -61,6 +61,15 @@ For deployment and further information please reference to this [documentation](
 
 [![Documentation](/.images/documentation.svg)](https://docs.aws.amazon.com/guidance/latest/cloud-intelligence-dashboards/data-exports.html)
 
+### Encryption of the data bucket
+
+By default the data bucket uses SSE-S3 (AES256). Set `DataBucketEncryption` to `SSE-KMS` to use SSE-KMS with the AWS managed key (`aws/s3`) instead, for example in accounts that enforce AWS Control Tower control `CT.S3.PR.10`.
+
+* The collection roles need no extra KMS permissions: the key policy of the AWS managed key lets principals of the account use it through Amazon S3.
+* Objects already in the bucket keep their encryption. New objects use the new default.
+* Principals in other accounts cannot use the AWS managed key. If another account reads the bucket, this option does not fit.
+* Only the bucket created by `deploy-data-collection.yaml` changes. The regional buckets of the Compute Optimizer module keep SSE-S3.
+* The parameter does not set a customer managed key. `DataBucketsKmsKeysArns` only grants the roles access to keys.
 
 ### Contributing
 See [CONTRIBUTING.md](CONTRIBUTING.md)

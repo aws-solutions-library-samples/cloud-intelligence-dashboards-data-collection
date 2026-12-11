@@ -18,6 +18,7 @@ Metadata:
           - ScheduleFrequent
           - CFNSourceBucket
           - DataBucketsKmsKeysArns
+          - DataBucketEncryption
       - Label:
           default: 'Available modules'
         Parameters:
@@ -88,6 +89,8 @@ Metadata:
         default: "DO NOT CHANGE - A bucket that contains WA-Labs CloudFormation templates. Must be always 'aws-managed-cost-intelligence-dashboards'"
       DataBucketsKmsKeysArns:
         default: ""
+      DataBucketEncryption:
+        default: 'Default encryption of the data bucket'
       IncludeTAModule:
         default: 'Include AWS Trusted Advisor Data Collection Module'
       IncludeRightsizingModule:
@@ -226,6 +229,11 @@ Parameters:
     Type: String
     Description: "ARNs of KMS Keys for data buckets and/or Glue Catalog. Comma separated list, no spaces. Keep empty if data Buckets and Glue Catalog are not Encrypted with KMS. You can also set it to '*' to grant decrypt permission for all the keys."
     Default: ""
+  DataBucketEncryption:
+    Type: String
+    Description: "Default encryption of the data bucket: SSE-S3 (AES256), or SSE-KMS with the AWS managed key (aws/s3), for example to meet AWS Control Tower control CT.S3.PR.10. Objects already in the bucket are not re-encrypted. The AWS managed key cannot be used by principals in other accounts."
+    AllowedValues: [ "SSE-S3", "SSE-KMS" ]
+    Default: "SSE-S3"
   IncludeTAModule:
     Type: String
     Description: Collects AWS Trusted Advisor recommendations data
@@ -443,6 +451,7 @@ Conditions:
     - ""
   ProdCFNTemplateUsed: !Equals [ !Ref CFNSourceBucket,  'aws-managed-cost-intelligence-dashboards' ]
   NeedDataBucketsKms: !Not [ !Equals [ !Ref DataBucketsKmsKeysArns, "" ] ]
+  DataBucketSseKms: !Equals [ !Ref DataBucketEncryption, "SSE-KMS" ]
   DeployIncludeReferenceModule: !Equals [ !Ref IncludeReferenceModule, "yes"]
   DeployRDSModule: !Equals [ !Ref IncludeRDSModule, "yes"]
   DeployDevOpsAgentModule: !Equals [ !Ref IncludeDevOpsAgentModule, "yes"]
@@ -484,8 +493,13 @@ Resources:
         Status: Enabled
       BucketEncryption:
         ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault:
-              SSEAlgorithm: AES256
+          - !If
+            - DataBucketSseKms
+            - BucketKeyEnabled: true
+              ServerSideEncryptionByDefault:
+                SSEAlgorithm: aws:kms
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
       PublicAccessBlockConfiguration:
             BlockPublicAcls : true
             BlockPublicPolicy : true
