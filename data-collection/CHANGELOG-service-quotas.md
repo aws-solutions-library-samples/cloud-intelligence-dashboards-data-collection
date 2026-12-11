@@ -1,5 +1,35 @@
 # Service Quotas Module — Change Log
 
+## v1.0.1 — Upgrade from older Data Collection versions without "Table already exists"
+
+### Problem Fixed
+Up to Data Collection v3.14.7, the module's crawler created `service_quotas_data` and
+`service_quotas_history`. From v3.14.8 the module defined them as `AWS::Glue::Table`, so updating an
+account that had already run the old crawler failed with `Table already exists` and the whole
+Data Collection stack rolled back. The only workaround was to delete both tables by hand first.
+
+### Fix
+Both tables now use `Custom::ManageGlueTable` (create, or update if the table exists), the same as
+the QuickSight and Trusted Advisor modules. Upgrading is a normal template update again.
+
+### Upgrade notes
+- **From v3.14.7 or earlier, or a new install:** update as usual. No manual step.
+- **From v3.14.8 to v3.14.12 with the Service Quotas module enabled:** CloudFormation can't hand the
+  existing `AWS::Glue::Table` resources over to the new ones, so the update removes the
+  `service_quotas_data` and `service_quotas_history` table definitions (the data in S3 is kept). After the
+  update, rebuild the module once:
+  1. Update the Data Collection stack with **Use current template**, `IncludeServiceQuotasModule` = `no`.
+     Wait for `UPDATE_COMPLETE`.
+  2. Update it again with **Use current template**, `IncludeServiceQuotasModule` = `yes`. Wait for
+     `UPDATE_COMPLETE`. Both tables are created again.
+  3. Run the Service Quotas collection once (Step Functions, `<prefix>service-quotas-StateMachine`).
+
+### Files Changed
+- `deploy/module-service-quotas.yaml`: `ServiceQuotasDataTable` and `ServiceQuotasHistoryTable`
+  (`AWS::Glue::Table`) replaced by `ServiceQuotasDataGlueTable` and `ServiceQuotasHistoryGlueTable`
+  (`Custom::ManageGlueTable`); new `LambdaManageGlueTableARN` parameter.
+- `deploy/deploy-data-collection.yaml`: passes `LambdaManageGlueTableARN` to the Service Quotas module.
+
 ## v1.0.0 — Native utilization API, parallel regions, service filter
 
 Complete overhaul of the Service Quotas data collection module. Replaced the history-driven,
