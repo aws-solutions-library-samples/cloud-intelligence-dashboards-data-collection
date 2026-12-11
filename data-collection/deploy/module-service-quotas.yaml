@@ -32,6 +32,9 @@ Parameters:
   LambdaAnalyticsARN:
     Type: String
     Description: Arn of lambda for Analytics
+  LambdaManageGlueTableARN:
+    Type: String
+    Description: ARN of a Lambda for Managing GlueTable
   AccountCollectorLambdaARN:
     Type: String
     Description: Arn of the Account Collector Lambda
@@ -64,11 +67,14 @@ Conditions:
   NeedDataBucketsKms: !Not [ !Equals [ !Ref DataBucketsKmsKeysArns, "" ] ] 
 
 Resources:
-  ServiceQuotasDataTable:
-    Type: AWS::Glue::Table
+  # Custom::ManageGlueTable (create, or update if the table exists), like the QuickSight and Trusted
+  # Advisor modules: up to v3.14.7 the module's crawler created these tables, so a plain AWS::Glue::Table
+  # fails with "Table already exists" on upgrade. New logical IDs because CloudFormation can't change a
+  # resource's type in place.
+  ServiceQuotasDataGlueTable:
+    Type: Custom::ManageGlueTable
     Properties:
-      CatalogId: !Ref AWS::AccountId
-      DatabaseName: !Ref DatabaseName
+      ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
         Name: service_quotas_data
         Parameters:
@@ -128,11 +134,10 @@ Resources:
             Type: string
         TableType: EXTERNAL_TABLE
 
-  ServiceQuotasHistoryTable:
-    Type: AWS::Glue::Table
+  ServiceQuotasHistoryGlueTable:
+    Type: Custom::ManageGlueTable
     Properties:
-      CatalogId: !Ref AWS::AccountId
-      DatabaseName: !Ref DatabaseName
+      ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
         Name: service_quotas_history
         Parameters:
