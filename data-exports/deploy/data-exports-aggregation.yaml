@@ -28,6 +28,7 @@ Metadata:
           - EnableIAMPrincipalData
           - EnableStandardizedCostAndRate
           - RolePath
+          - PermissionsBoundary
           - CUR2TimeGranularity
           - FOCUSTimeGranularity
           - LegacyLocalBucket
@@ -136,6 +137,10 @@ Parameters:
     Type: String
     Description: Path for roles where PermissionBoundaries can limit location
     Default: '/'
+  PermissionsBoundary:
+    Type: String
+    Description: ARN of a permissions boundary policy to attach to every IAM role this stack creates. Keep empty for no permissions boundary.
+    Default: ''
   CUR2TimeGranularity:
     Type: String
     Description: Changing of this parameter will require redeployment of this Stack, purging of data in Destination and then additional Backfill request. HOURLY is a recommended option unless your AWS invoice is more then $50M (in this case contact your TAM when installing).
@@ -186,6 +191,7 @@ Parameters:
 
 Conditions:
   EmptySourceAccountIds: !Equals [ !Ref SourceAccountIds, '']
+  NeedPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundary, '']]
   IsDestinationAccount: !Equals [!Ref DestinationAccountId, !Ref 'AWS::AccountId']
   IsSourceAccount:
     # it is Source account if it is not a destination or if it is a destination and it is listed in Source Accounts (as the first one).
@@ -623,6 +629,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       Path: !Sub /${ResourcePrefix}/
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -659,6 +666,7 @@ Resources:
     Type: AWS::IAM::Role
     Condition: DeployWriteBlocker
     Properties:
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -989,6 +997,7 @@ Resources:
     Condition: DeployCOHServiceRole
     Properties:
       RoleName: !Sub "${AWS::StackName}-LambdaExecutionRole"
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1210,6 +1219,7 @@ Resources:
     Condition: DeployAnyExportViaLambda
     Properties:
       Path: !Sub /${ResourcePrefix}/
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: 2012-10-17
         Statement:
@@ -1999,6 +2009,7 @@ Resources:
             Action:
               - 'sts:AssumeRole'
       Path: !Ref RolePath
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       Policies:
         - PolicyName: CrawlerPolicy
           PolicyDocument:
@@ -2055,6 +2066,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       Path: !Sub /${ResourcePrefix}/
+      PermissionsBoundary: !If [NeedPermissionsBoundary, !Ref PermissionsBoundary, !Ref 'AWS::NoValue']
       #RoleName: CID-Analytics
       AssumeRolePolicyDocument:
         Version: 2012-10-17
