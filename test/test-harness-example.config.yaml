@@ -1,0 +1,35 @@
+# Example settings for the from-scratch test (run-test-from-scratch.sh, test_from_scratch.py, cleanup.py, diagnose.sh).
+# Copy to test-harness.config.yaml in this folder and edit. The copy is read automatically; this example is not.
+# Without test-harness.config.yaml the test behaves as it always has: one account (the current credentials), CID-DC- names.
+# Do not commit your copy: it holds account ids and AWS profile names.
+#
+# Pick the environment here; there are no command-line options for it.
+active_profile: dev
+
+# Optional. Applies to every profile; a profile can override any of these.
+defaults:
+  prefix: CID-DC-                        # ResourcePrefix and stack names
+  bucket_prefix: cid-data-               # data bucket is <bucket_prefix><data collection account>
+  regions_in_scope: us-east-1,eu-west-1  # RegionsInScope
+  region: us-east-1                      # where the stacks go; omit to use the AWS CLI profile's region
+
+profiles:
+  # Same as running without a config file, but with an explicit AWS profile: one account is both roles.
+  # account_id is optional; when given it is checked against the profile.
+  main:
+    description: Old behaviour. Data collection and management in the account of the given profile.
+    data_collection: {aws_profile: example-single}
+
+  # Data collection in a member finops account but leveraging a payer/management (multiple payers supported).
+  dev:
+    description: Separate data collection and management
+    data_collection: {aws_profile: example-dev-finops, account_id: '111111111111'}
+    management:
+      - {aws_profile: example-dev-payer-1, account_id: '222222222222'}
+
+  pr-testing:
+    description: PR testing environment.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+

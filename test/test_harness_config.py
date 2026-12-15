@@ -1,0 +1,126 @@
+"""Optional settings for the from-scratch test: test-harness.config.yaml next to this file.
+
+Without the file nothing changes: the current credentials' account is both the data collection
+and the management account, and the names below are used.
+
+With the file, the profile named by `active_profile` sets the prefixes, regions, the data
+collection account and the management (payer) account(s). Every module is always tested.
+
+    active_profile: main-dev
+    defaults:                       # optional, applies to every profile
+      prefix: CID-DC-
+      bucket_prefix: cid-data-
+      regions_in_scope: us-east-1,eu-west-1
+      region: us-east-1             # optional, otherwise the AWS CLI profile's region
+    profiles:
+      main-dev:
+        data_collection: {aws_profile: cid-dev-finops, account_id: '111111111111'}
+        management:                 # optional, otherwise the data collection account
+          - {aws_profile: cid-dev-mgmt, account_id: '222222222222'}
+
+Each account_id is checked against its aws_profile before anything is deployed.
+Run as a script, this prints shell variables for run-test-from-scratch.sh and diagnose.sh
+(nothing when there is no config file).
+"""
+import os
+import sys
+import shlex
+from pathlib import Path
+
+import boto3
+
+CONFIG_FILE = Path(__file__).resolve().parent / 'test-harness.config.yaml'
+
+# Values used when there is no config file, or when the config does not set them.
+DEFAULTS = {
+    'prefix': 'CID-DC-',
+    'bucket_prefix': 'cid-data-',
+    'regions_in_scope': 'us-east-1,eu-west-1',
+    'region': None,
+}
+PROFILE_KEYS = set(DEFAULTS) | {'description', 'data_collection', 'management'}
+
+
+def _load():
+    """Return the settings of the active profile, or the defaults when there is no config file."""
+    settings = dict(DEFAULTS, profile=None, data_collection={}, management=[])
+    if not CONFIG_FILE.exists():
+        return settings
+    import yaml  # only needed with a config file  # pylint: disable=import-outside-toplevel
+    cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding='utf-8')) or {}
+    profiles = cfg.get('profiles') or {}
+    name = cfg.get('active_profile')
+    if name not in profiles:
+        raise SystemExit(f'{CONFIG_FILE.name}: active_profile {name!r} is not in profiles ({", ".join(profiles) or "none"})')
+    profile = profiles[name] or {}
+    for where, block, allowed in (('defaults', cfg.get('defaults') or {}, set(DEFAULTS)), (f'profile {name}', profile, PROFILE_KEYS)):
+        unknown = set(block) - allowed
+        if unknown:
+            raise SystemExit(f'{CONFIG_FILE.name}: unknown key(s) {sorted(unknown)} in {where}. Allowed: {sorted(allowed)}')
+    settings.update(cfg.get('defaults') or {})
+    settings.update({k: v for k, v in profile.items() if k in DEFAULTS})
+    settings['profile'] = name
+    settings['data_collection'] = dict(profile.get('data_collection') or {})
+    management = profile.get('management') or []
+    settings['management'] = [dict(m) for m in ([management] if isinstance(management, dict) else management)]
+    for m in settings['management']:
+        if not m.get('aws_profile'):
+            raise SystemExit(f'{CONFIG_FILE.name}: every management entry needs an aws_profile ({m})')
+    return settings
+
+
+SETTINGS = _load()
+PREFIX = SETTINGS['prefix']
+BUCKET_PREFIX = SETTINGS['bucket_prefix']
+REGIONS = SETTINGS['regions_in_scope']
+DATA_COLLECTION = SETTINGS['data_collection']
+MANAGEMENT = SETTINGS['management']  # empty: the data collection account is the management account
+
+# The tests use the default boto3 session everywhere; point it at the data collection account.
+if DATA_COLLECTION.get('aws_profile'):
+    os.environ['AWS_PROFILE'] = DATA_COLLECTION['aws_profile']
+if SETTINGS['region']:
+    os.environ['AWS_DEFAULT_REGION'] = SETTINGS['region']
+
+
+def session_for(entry):
+    """boto3 session for a data_collection or management entry."""
+    return boto3.session.Session(profile_name=entry.get('aws_profile'), region_name=SETTINGS['region'])
+
+
+def management_account_ids(default):
+    """Comma list for ManagementAccountID; `default` (the data collection account) without management entries."""
+    return ','.join(str(m['account_id']) for m in MANAGEMENT) if MANAGEMENT else default
+
+
+def _check_identities():
+    """Fail before any change if a profile signs in to a different account than the config says."""
+    for role, entry in [('data collection', DATA_COLLECTION)] + [('management', m) for m in MANAGEMENT]:
+        try:
+            got = session_for(entry).client('sts').get_caller_identity()['Account']
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            raise SystemExit(f'{CONFIG_FILE.name}: cannot sign in to the {role} account with AWS profile '
+                             f'{entry.get("aws_profile")!r}: {type(exc).__name__}. Refresh credentials and retry.') from None
+        want = entry.get('account_id')
+        if want and str(want) != got:
+            raise SystemExit(f'{CONFIG_FILE.name}: {role} profile {entry.get("aws_profile")!r} is account {got}, '
+                             f'config says {want}. Refusing to continue.')
+        entry['account_id'] = got
+
+
+if CONFIG_FILE.exists():
+    _check_identities()
+    print(f'{CONFIG_FILE.name}: profile {SETTINGS["profile"]}, data collection {DATA_COLLECTION["account_id"]}, '
+          f'management {management_account_ids(DATA_COLLECTION["account_id"])}, prefix {PREFIX}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    if CONFIG_FILE.exists():
+        q = shlex.quote
+        lines = [f'PREFIX={q(PREFIX)}', f'BUCKET_PREFIX={q(BUCKET_PREFIX)}',
+                 f'MGMT_PROFILES={q(" ".join(m["aws_profile"] for m in MANAGEMENT))}']
+        if DATA_COLLECTION.get('aws_profile'):
+            lines.append(f'export AWS_PROFILE={q(DATA_COLLECTION["aws_profile"])}')
+        if SETTINGS['region']:
+            lines.append(f'export AWS_DEFAULT_REGION={q(SETTINGS["region"])}')
+        print('\n'.join(lines))

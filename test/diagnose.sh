@@ -6,7 +6,11 @@
 set -o pipefail
 
 PREFIX="CID-DC-"
-REGION=$(aws configure get region 2>/dev/null || echo "us-east-1")
+BUCKET_PREFIX="cid-data-"
+# optional test-harness.config.yaml next to this script: prefixes, AWS profile, region
+harness_cfg=$(python3 "$(dirname "$0")/test_harness_config.py") || exit 1
+eval "$harness_cfg"
+REGION=${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || echo "us-east-1")}
 ACCOUNT_ID=$(aws sts get-caller-identity --query "Account" --output text)
 LOOKBACK_MINS=${1:-60}  # default 60 minutes, override with first arg
 
@@ -183,7 +187,7 @@ fi
 # 5. Check S3 data bucket contents
 echo ""
 echo -e "${CYAN}--- S3 Data Bucket ---${NC}"
-BUCKET="cid-data-${ACCOUNT_ID}"
+BUCKET="${BUCKET_PREFIX}${ACCOUNT_ID}"
 
 if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
     echo -e "${GREEN}✓ Bucket exists: $BUCKET${NC}"

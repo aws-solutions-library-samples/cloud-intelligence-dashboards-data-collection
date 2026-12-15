@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 
+import test_harness_config as cfg  # optional test-harness.config.yaml; without it nothing changes
+
 
 logger = logging.getLogger(__name__)
 version = json.load(open('data-collection/utils/version.json'))['version']
@@ -26,9 +28,9 @@ UNDERLINE = '\033[4m'
 region = boto3.session.Session().region_name
 account_id = boto3.client('sts').get_caller_identity()['Account']
 
-PREFIX = "CID-DC-"
-BUCKET_PREFIX='cid-data-'
-REGIONS = "us-east-1,eu-west-1"
+PREFIX = cfg.PREFIX                 # default "CID-DC-"
+BUCKET_PREFIX = cfg.BUCKET_PREFIX   # default 'cid-data-'
+REGIONS = cfg.REGIONS               # default "us-east-1,eu-west-1"
 # Kiro source bucket holding the test user-activity CSVs. Defaults to the
 # per-account naming convention; override with KIRO_SOURCE_BUCKETS to point at
 # a specific bucket without committing an account id to source control.
@@ -156,6 +158,25 @@ def watch_stacks(cloudformation, stack_names = None):
         time.sleep(5)
 
 
+def grant_template_read(bucket, account_ids):
+    '''Let the management accounts read the uploaded templates (cfn/*). Only used with management accounts in the config.'''
+    s3c = boto3.client('s3')
+    try:
+        policy = json.loads(s3c.get_bucket_policy(Bucket=bucket)['Policy'])
+    except s3c.exceptions.ClientError:
+        policy = {'Version': '2012-10-17', 'Statement': []}
+    policy['Statement'] = [s for s in policy['Statement'] if s.get('Sid') != 'CidTestManagementTemplateRead']
+    policy['Statement'].append({
+        'Sid': 'CidTestManagementTemplateRead',
+        'Effect': 'Allow',
+        'Principal': {'AWS': [f'arn:aws:iam::{a}:root' for a in sorted(set(account_ids))]},
+        'Action': 's3:GetObject',
+        'Resource': f'arn:aws:s3:::{bucket}/cfn/*',
+    })
+    logger.info(f'granting s3:GetObject on {bucket}/cfn/* to {sorted(set(account_ids))}')
+    s3c.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
+
+
 def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dict]):
 
     options = dict(
@@ -193,39 +214,46 @@ def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dic
 def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
     logger.info(f"account_id={account_id} region={boto3.session.Session().region_name}")
 
-    deploy_stack(
-        cloudformation=cloudformation,
-        stack_name=f'{PREFIX}OptimizationDataReadPermissionsStack',
-        url=f'https://{bucket}.s3.amazonaws.com/cfn/data-collection/v{version}/deploy-data-read-permissions.yaml',
-        parameters=[
-            {'ParameterKey': 'CFNSourceBucket',                 'ParameterValue': bucket},
-            {'ParameterKey': 'DataCollectionAccountID',         'ParameterValue': account_id},
-            {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
-            {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
-            {'ParameterKey': 'AllowModuleReadInMgmt',           'ParameterValue': "yes"},
-            {'ParameterKey': 'OrganizationalUnitIds',           'ParameterValue': org_unit_id},
-            {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
-            {'ParameterKey': 'IncludeBudgetsModule',            'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeComputeOptimizerModule',   'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeCostAnomalyModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeSupportCasesModule',       'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeECSChargebackModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeInventoryCollectorModule', 'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRDSUtilizationModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRDSModule',                'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRightsizingModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeTAModule',                 'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeTransitGatewayModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeBackupModule',             'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeHealthEventsModule',       'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeLicenseManagerModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeServiceQuotasModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeResilienceHubModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
-       ]
-    )
+    # Read permissions go in each management account. Without management accounts in the config: this account, as before.
+    read_targets = [(cloudformation, org_unit_id)]
+    if cfg.MANAGEMENT:
+        sessions = [cfg.session_for(m) for m in cfg.MANAGEMENT]
+        read_targets = [(s.client('cloudformation'), s.client('organizations').list_roots()['Roots'][0]['Id']) for s in sessions]
+        grant_template_read(bucket, [m['account_id'] for m in cfg.MANAGEMENT])
+    for read_cloudformation, read_org_unit_id in read_targets:
+        deploy_stack(
+            cloudformation=read_cloudformation,
+            stack_name=f'{PREFIX}OptimizationDataReadPermissionsStack',
+            url=f'https://{bucket}.s3.amazonaws.com/cfn/data-collection/v{version}/deploy-data-read-permissions.yaml',
+            parameters=[
+                {'ParameterKey': 'CFNSourceBucket',                 'ParameterValue': bucket},
+                {'ParameterKey': 'DataCollectionAccountID',         'ParameterValue': account_id},
+                {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
+                {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
+                {'ParameterKey': 'AllowModuleReadInMgmt',           'ParameterValue': "yes"},
+                {'ParameterKey': 'OrganizationalUnitIds',           'ParameterValue': read_org_unit_id},
+                {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
+                {'ParameterKey': 'IncludeBudgetsModule',            'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeComputeOptimizerModule',   'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeCostAnomalyModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeSupportCasesModule',       'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeECSChargebackModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeInventoryCollectorModule', 'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRDSUtilizationModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRDSModule',                'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRightsizingModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeTAModule',                 'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeTransitGatewayModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeBackupModule',             'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeHealthEventsModule',       'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeLicenseManagerModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeServiceQuotasModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeResilienceHubModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
+           ]
+        )
 
     deploy_stack(
         cloudformation=cloudformation,
@@ -237,7 +265,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
             {'ParameterKey': 'DestinationBucket',               'ParameterValue': BUCKET_PREFIX},
             {'ParameterKey': 'Schedule',                        'ParameterValue': 'rate(1 day)'},
             {'ParameterKey': 'ScheduleFrequent',                'ParameterValue': 'rate(1 day)'},
-            {'ParameterKey': 'ManagementAccountID',             'ParameterValue': account_id},
+            {'ParameterKey': 'ManagementAccountID',             'ParameterValue': cfg.management_account_ids(account_id)},
             {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
             {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
             {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
@@ -274,10 +302,15 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
 
     # Wait for data collection stacks first (summarization depends on exports from data collection)
     logger.info('Waiting for data collection stacks')
-    watch_stacks(cloudformation, [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-    ])
+    if cfg.MANAGEMENT:
+        for read_cloudformation, _ in read_targets:
+            watch_stacks(read_cloudformation, [f'{PREFIX}OptimizationDataReadPermissionsStack'])
+        watch_stacks(cloudformation, [f'{PREFIX}OptimizationDataCollectionStack'])
+    else:
+        watch_stacks(cloudformation, [
+            f'{PREFIX}OptimizationDataReadPermissionsStack',
+            f'{PREFIX}OptimizationDataCollectionStack',
+        ])
 
     # Deploy summarization after data collection exports are available
     deploy_stack(
@@ -488,6 +521,14 @@ def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue):
         f'{PREFIX}OptimizationDataCollectionStack',
         f'{PREFIX}SupportCaseSummarizationStack',
     ])
+    for management in cfg.MANAGEMENT:  # read permissions in the management accounts from the config
+        read_cloudformation = cfg.session_for(management).client('cloudformation')
+        try:
+            read_cloudformation.delete_stack(StackName=f'{PREFIX}OptimizationDataReadPermissionsStack')
+            logger.info(f"deleting {PREFIX}OptimizationDataReadPermissionsStack in {management['account_id']} initiated")
+        except read_cloudformation.exceptions.ClientError as exc:
+            logger.error(f"{management['account_id']} {exc}")
+        watch_stacks(read_cloudformation, [f'{PREFIX}OptimizationDataReadPermissionsStack'])
     try:
         logger.info('Deleting all athena tables in optimization_data')
         tables = athena.list_table_metadata(CatalogName='AwsDataCatalog', DatabaseName='optimization_data')['TableMetadataList']

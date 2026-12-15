@@ -4,6 +4,11 @@
 
 
 PREFIX="CID-DC-"
+BUCKET_PREFIX="cid-data-"
+MGMT_PROFILES=""
+# optional test-harness.config.yaml next to this script: prefixes, AWS profiles, region, management accounts
+harness_cfg=$(python3 "$(dirname "$0")/test_harness_config.py") || exit 1
+eval "$harness_cfg"
 account_id=$(aws sts get-caller-identity --query "Account" --output text)
 bucket=cid-$account_id-test
 export bucket
@@ -11,7 +16,7 @@ export bucket
 # Teardown mode: delete all stacks and clean up
 if [ "$1" = "--teardown" ]; then
     echo "Tearing down all CID stacks..."
-    BUCKET_NAME="cid-data-${account_id}"
+    BUCKET_NAME="${BUCKET_PREFIX}${account_id}"
 
     # Empty data bucket (including versioned objects)
     echo "Emptying bucket $BUCKET_NAME..."
@@ -47,6 +52,13 @@ except Exception as e:
         echo "$stack deleted"
     done
 
+    # Read permissions in management accounts from the config (none without a config file)
+    for profile in $MGMT_PROFILES; do
+        echo "Deleting ${PREFIX}OptimizationDataReadPermissionsStack in profile $profile..."
+        aws cloudformation delete-stack --profile "$profile" --stack-name "${PREFIX}OptimizationDataReadPermissionsStack" 2>/dev/null
+        aws cloudformation wait stack-delete-complete --profile "$profile" --stack-name "${PREFIX}OptimizationDataReadPermissionsStack" 2>/dev/null
+    done
+
     # Clean up Glue database
     echo "Deleting Glue database optimization_data..."
     aws glue delete-database --name optimization_data 2>/dev/null
@@ -56,7 +68,7 @@ except Exception as e:
 fi
 
 # create the CFN template bucket if it does not exist yet
-region=$(aws configure get region)
+region=${AWS_DEFAULT_REGION:-$(aws configure get region)}
 region=${region:-us-east-1}
 if ! aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
     echo "Creating template bucket $bucket in $region"
@@ -75,4 +87,4 @@ fi
 ./data-collection/utils/upload.sh "$bucket"
 
 # run test
-python3 ./test/test_from_scratch.py "$@"
+python3 "$(dirname "$0")/test_from_scratch.py" "$@"

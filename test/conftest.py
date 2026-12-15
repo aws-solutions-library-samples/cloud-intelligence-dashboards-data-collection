@@ -7,6 +7,7 @@ import boto3
 import pytest
 
 from utils import prepare_stacks, cleanup_stacks
+import test_harness_config as cfg
 
 logger = logging.getLogger(__name__)
 _start_time = None
@@ -52,10 +53,14 @@ def account_id():
 
 @pytest.fixture(scope='session')
 def org_unit_id():
+    if cfg.MANAGEMENT:  # management accounts from the config: utils looks up each one's root
+        return None
     return boto3.client("organizations").list_roots()["Roots"][0]["Id"]
 
 @pytest.fixture(scope='session')
 def org_unit_id():
+    if cfg.MANAGEMENT:  # management accounts from the config: utils looks up each one's root
+        return None
     return boto3.client("organizations").list_roots()["Roots"][0]["Id"]
 
 @pytest.fixture(scope='session')
