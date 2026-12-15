@@ -7,7 +7,8 @@ Description: >-
   everything up for a short window so billing lines are produced, then stops or deletes it.
   Persistent cost is a few dollars per month; the weekly window adds roughly one dollar.
   EC2, RDS, Aurora and ECS start and stop through EventBridge Scheduler universal targets
-  (instance scheduling). Bedrock and Kiro usage generators are in the nested stack ai-workload.yaml.
+  (instance scheduling). Nested stacks: network.yaml (VPC), compute.yaml (EC2, RDS, Aurora, ECS, Lambda and
+  their schedules), ai-workload.yaml (Bedrock and Kiro usage generators).
   DRAFT: not linted or deployed.
 
 Parameters:
@@ -36,8 +37,8 @@ Parameters:
       must be the S3 HTTPS URL of the folder, with no trailing slash and no file name,
       for example https://my-bucket.s3.amazonaws.com/workload-stacks
     Description: >-
-      REQUIRED when Bedrock or Kiro is on (Preset all, or EnableBedrockGenerator / EnableKiroSynthetic true).
-      S3 HTTPS URL of the folder this template was uploaded to, which must also hold ai-workload.yaml.
+      REQUIRED. S3 HTTPS URL of the folder this template was uploaded to, which must also hold the nested
+      templates network.yaml, compute.yaml and ai-workload.yaml.
       No trailing slash, no file name. Example: https://my-bucket.s3.amazonaws.com/workload-stacks
       (for a template at https://my-bucket.s3.amazonaws.com/workload-stacks/cid-test-workload.yaml).
   # ---------------------------------------------------------------- sizing
@@ -166,17 +167,13 @@ Parameters:
     Description: Open and resolve one low-severity case per week. Needs a Business or higher support plan.
 
 Rules:
-  AiWorkloadNeedsTemplateUrl:
-    RuleCondition: !Or
-      - !Equals [!Ref Preset, all]
-      - !Equals [!Ref EnableBedrockGenerator, 'true']
-      - !Equals [!Ref EnableKiroSynthetic, 'true']
+  NestedTemplateUrlRequired:
     Assertions:
       - Assert: !Not [!Equals [!Ref NestedTemplateBaseUrl, '']]
         AssertDescription: >-
-          Bedrock or Kiro is on, so NestedTemplateBaseUrl is required. Set it to the S3 folder this template
-          was launched from, e.g. https://my-bucket.s3.amazonaws.com/workload-stacks (no trailing slash, no file name).
-          Or set Preset to custom and leave EnableBedrockGenerator and EnableKiroSynthetic false.
+          NestedTemplateBaseUrl is required. Set it to the S3 folder this template was launched from, which must also
+          hold network.yaml, compute.yaml and ai-workload.yaml, e.g. https://my-bucket.s3.amazonaws.com/workload-stacks
+          (no trailing slash, no file name).
 
 Conditions:
   IsAll: !Equals [!Ref Preset, all]
@@ -200,261 +197,10 @@ Conditions:
     - !Condition ModRds
   NeedVpc: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModEcs, !Condition ModElastiCache, !Condition ModEks, !Condition ModTgw]
   NeedDbSubnetGroup: !Or [!Condition ModRds, !Condition ModAurora]
-  StopEc2: !And [!Condition ModEc2, !Equals [!Ref KeepEc2Running, 'false']]
+  UseCompute: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModEcs, !Condition ModLambda]
   UseAi: !Or [!Condition UseBedrock, !Condition UseKiro]
 
 Resources:
-  # ---------------------------------------------------------------- network
-  Vpc:
-    Type: AWS::EC2::VPC
-    Condition: NeedVpc
-    Properties:
-      CidrBlock: !Ref VpcCidr
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
-      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}vpc'}]
-
-  Igw:
-    Type: AWS::EC2::InternetGateway
-    Condition: NeedVpc
-    Properties:
-      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}igw'}]
-
-  IgwAttachment:
-    Type: AWS::EC2::VPCGatewayAttachment
-    Condition: NeedVpc
-    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
-
-  SubnetA:
-    Type: AWS::EC2::Subnet
-    Condition: NeedVpc
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !GetAZs '']
-      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 2, 7]]
-      MapPublicIpOnLaunch: true
-      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-a'}]
-
-  SubnetB:
-    Type: AWS::EC2::Subnet
-    Condition: NeedVpc
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !GetAZs '']
-      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 2, 7]]
-      MapPublicIpOnLaunch: true
-      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-b'}]
-
-  RouteTable:
-    Type: AWS::EC2::RouteTable
-    Condition: NeedVpc
-    Properties: {VpcId: !Ref Vpc}
-
-  DefaultRoute:
-    Type: AWS::EC2::Route
-    Condition: NeedVpc
-    DependsOn: IgwAttachment
-    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
-
-  RouteAssocA:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: NeedVpc
-    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
-
-  RouteAssocB:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: NeedVpc
-    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
-
-  # No ingress. Egress is allowed so Fargate can pull its image.
-  WorkloadSg:
-    Type: AWS::EC2::SecurityGroup
-    Condition: NeedVpc
-    Properties:
-      GroupDescription: CID test workload, no inbound
-      VpcId: !Ref Vpc
-
-  # ---------------------------------------------------------------- inventory: EC2, EBS, ENI
-  Ec2Instance:
-    Type: AWS::EC2::Instance
-    Condition: ModEc2
-    Properties:
-      ImageId: !Ref LatestAmiId
-      InstanceType: !Ref Ec2InstanceType
-      SubnetId: !Ref SubnetA
-      SecurityGroupIds: [!Ref WorkloadSg]
-      Tags:
-        - {Key: Name, Value: !Sub '${ResourcePrefix}ec2'}
-        - {Key: division, Value: !Ref InfraDivision}
-        - {Key: application, Value: !Ref InfraApplication}
-        - {Key: env, Value: !Ref InfraEnv}
-        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
-        - {Key: Project, Value: cid-test}
-
-  DataVolume:
-    Type: AWS::EC2::Volume
-    Condition: ModEc2
-    DeletionPolicy: Delete
-    Properties:
-      AvailabilityZone: !GetAtt SubnetA.AvailabilityZone
-      Size: 1
-      VolumeType: gp3
-      Encrypted: true
-      Tags:
-        - {Key: Name, Value: !Sub '${ResourcePrefix}data'}
-        - {Key: cid-test-backup, Value: 'true'}
-        - {Key: division, Value: !Ref InfraDivision}
-        - {Key: application, Value: !Ref InfraApplication}
-        - {Key: env, Value: !Ref InfraEnv}
-        - {Key: Project, Value: cid-test}
-
-  DataVolumeAttachment:
-    Type: AWS::EC2::VolumeAttachment
-    Condition: ModEc2
-    Properties: {InstanceId: !Ref Ec2Instance, VolumeId: !Ref DataVolume, Device: /dev/sdf}
-
-  # ---------------------------------------------------------------- inventory + rds-usage: RDS
-  DbSubnetGroup:
-    Type: AWS::RDS::DBSubnetGroup
-    Condition: NeedDbSubnetGroup
-    Properties:
-      DBSubnetGroupDescription: CID test
-      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
-
-  DbInstance:
-    Type: AWS::RDS::DBInstance
-    Condition: ModRds
-    DeletionPolicy: Delete
-    UpdateReplacePolicy: Delete
-    Properties:
-      Engine: mysql
-      DBInstanceClass: !Ref RdsInstanceClass
-      AllocatedStorage: '20'
-      StorageType: gp3
-      StorageEncrypted: true
-      MasterUsername: cidadmin
-      ManageMasterUserPassword: true
-      DBSubnetGroupName: !Ref DbSubnetGroup
-      VPCSecurityGroups: [!Ref WorkloadSg]
-      PubliclyAccessible: false
-      MultiAZ: false
-      BackupRetentionPeriod: 1
-      DeleteAutomatedBackups: true
-      DeletionProtection: false
-      Tags:
-        - {Key: cid-test-backup, Value: 'true'}
-        - {Key: division, Value: !Ref InfraDivision}
-        - {Key: application, Value: !Ref InfraApplication}
-        - {Key: env, Value: !Ref InfraEnv}
-        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
-        - {Key: Project, Value: cid-test}
-
-  AuroraCluster:
-    Type: AWS::RDS::DBCluster
-    Condition: ModAurora
-    DeletionPolicy: Delete
-    UpdateReplacePolicy: Delete
-    Properties:
-      Engine: aurora-mysql
-      MasterUsername: cidadmin
-      ManageMasterUserPassword: true
-      StorageEncrypted: true
-      DBSubnetGroupName: !Ref DbSubnetGroup
-      VpcSecurityGroupIds: [!Ref WorkloadSg]
-      BackupRetentionPeriod: 1
-      DeletionProtection: false
-      ServerlessV2ScalingConfiguration: {MinCapacity: 0.5, MaxCapacity: !Ref AuroraMaxCapacity}
-      Tags:
-        - {Key: cid-test-backup, Value: 'true'}
-        - {Key: division, Value: !Ref InfraDivision}
-        - {Key: application, Value: !Ref InfraApplication}
-        - {Key: env, Value: !Ref InfraEnv}
-        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
-        - {Key: Project, Value: cid-test}
-
-  AuroraInstance:
-    Type: AWS::RDS::DBInstance
-    Condition: ModAurora
-    DeletionPolicy: Delete
-    Properties:
-      Engine: aurora-mysql
-      DBClusterIdentifier: !Ref AuroraCluster
-      DBInstanceClass: db.serverless
-      PubliclyAccessible: false
-
-  # ---------------------------------------------------------------- ecs-chargeback
-  EcsCluster:
-    Type: AWS::ECS::Cluster
-    Condition: ModEcs
-    Properties: {ClusterName: !Sub '${ResourcePrefix}cluster'}
-
-  EcsTaskDefinition:
-    Type: AWS::ECS::TaskDefinition
-    Condition: ModEcs
-    Properties:
-      Family: !Sub '${ResourcePrefix}sleeper'
-      Cpu: '256'
-      Memory: '512'
-      NetworkMode: awsvpc
-      RequiresCompatibilities: [FARGATE]
-      RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
-      ContainerDefinitions:
-        - Name: sleeper
-          Image: public.ecr.aws/amazonlinux/amazonlinux:2023
-          Essential: true
-          Command: [sleep, infinity]
-
-  EcsService:
-    Type: AWS::ECS::Service
-    Condition: ModEcs
-    Properties:
-      ServiceName: !Sub '${ResourcePrefix}service'
-      Cluster: !Ref EcsCluster
-      TaskDefinition: !Ref EcsTaskDefinition
-      LaunchType: FARGATE
-      DesiredCount: 0
-      EnableECSManagedTags: true
-      PropagateTags: SERVICE
-      NetworkConfiguration:
-        AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: [!Ref SubnetA, !Ref SubnetB]
-          SecurityGroups: [!Ref WorkloadSg]
-      Tags:
-        - {Key: division, Value: !Ref InfraDivision}
-        - {Key: application, Value: !Ref InfraApplication}
-        - {Key: env, Value: !Ref InfraEnv}
-        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
-        - {Key: Project, Value: cid-test}
-
-  # ---------------------------------------------------------------- inventory: Lambda (also billed when invoked)
-  TestFunction:
-    Type: AWS::Lambda::Function
-    Condition: ModLambda
-    Properties:
-      FunctionName: !Sub '${ResourcePrefix}hello'
-      Runtime: python3.13
-      Architectures: [arm64]
-      Handler: index.handler
-      MemorySize: 128
-      Timeout: 10
-      Role: !GetAtt TestFunctionRole.Arn
-      Code:
-        ZipFile: |
-          def handler(event, context):
-              return {"ok": True}
-      Tags:
-        - {Key: Project, Value: cid-test}
-
-  TestFunctionRole:
-    Type: AWS::IAM::Role
-    Condition: ModLambda
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
-      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
-
   # ---------------------------------------------------------------- backup module
   BackupVault:
     Type: AWS::Backup::BackupVault
@@ -521,38 +267,30 @@ Resources:
         Hardware: {RpoInSecs: 86400, RtoInSecs: 86400}
         Software: {RpoInSecs: 86400, RtoInSecs: 86400}
 
-  # The app points at this stack and describes the EC2 instance and RDS instance as its components.
+  # The app points at the compute nested stack and describes its EC2 instance and RDS instance as components.
   ResilienceApp:
     Type: AWS::ResilienceHub::App
     Condition: UseResilienceHub
-    DependsOn: [Ec2Instance, DbInstance]
     Properties:
       Name: !Sub '${ResourcePrefix}app'
       ResiliencyPolicyArn: !Ref ResiliencyPolicy
       ResourceMappings:
         - MappingType: CfnStack
+          LogicalStackName: !GetAtt ComputeStack.Outputs.StackName
           PhysicalResourceId:
-            Identifier: !Ref AWS::StackId
+            Identifier: !Ref ComputeStack
             Type: Arn
       AppTemplateBody: !Sub >-
         {"version": 2,
          "resources": [
            {"name": "ec2", "type": "AWS::EC2::Instance",
-            "logicalResourceId": {"identifier": "Ec2Instance", "logicalStackName": "${AWS::StackName}"}},
+            "logicalResourceId": {"identifier": "Ec2Instance", "logicalStackName": "${ComputeStack.Outputs.StackName}"}},
            {"name": "rds", "type": "AWS::RDS::DBInstance",
-            "logicalResourceId": {"identifier": "DbInstance", "logicalStackName": "${AWS::StackName}"}}],
+            "logicalResourceId": {"identifier": "DbInstance", "logicalStackName": "${ComputeStack.Outputs.StackName}"}}],
          "appComponents": [
            {"name": "compute", "type": "AWS::ResilienceHub::ComputeAppComponent", "resourceNames": ["ec2"]},
            {"name": "database", "type": "AWS::ResilienceHub::DatabaseAppComponent", "resourceNames": ["rds"]}],
          "excludedResources": {}}
-
-  # ---------------------------------------------------------------- ephemeral resource prerequisites
-  CacheSubnetGroup:
-    Type: AWS::ElastiCache::SubnetGroup
-    Condition: ModElastiCache
-    Properties:
-      Description: CID test
-      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
 
   EksRole:
     Type: AWS::IAM::Role
@@ -654,17 +392,17 @@ Resources:
           STACK_NAME: !Ref AWS::StackName
           ACCOUNT_ID: !Ref AWS::AccountId
           # Empty string means the module is off; the code skips anything with an empty id.
-          VPC_ID: !If [NeedVpc, !Ref Vpc, '']
-          SUBNET_IDS: !If [NeedVpc, !Join [',', [!Ref SubnetA, !Ref SubnetB]], '']
-          SECURITY_GROUP_ID: !If [NeedVpc, !Ref WorkloadSg, '']
-          INSTANCE_ID: !If [ModEc2, !Ref Ec2Instance, '']
-          VOLUME_ID: !If [ModEc2, !Ref DataVolume, '']
-          DB_INSTANCE_ID: !If [ModRds, !Ref DbInstance, '']
-          CLUSTER_ID: !If [ModAurora, !Ref AuroraCluster, '']
-          ECS_CLUSTER: !If [ModEcs, !Ref EcsCluster, '']
-          ECS_SERVICE: !If [ModEcs, !GetAtt EcsService.Name, '']
+          VPC_ID: !If [NeedVpc, !GetAtt NetworkStack.Outputs.VpcId, '']
+          SUBNET_IDS: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SubnetIds, '']
+          SECURITY_GROUP_ID: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SecurityGroupId, '']
+          INSTANCE_ID: !If [ModEc2, !GetAtt ComputeStack.Outputs.InstanceId, '']
+          VOLUME_ID: !If [ModEc2, !GetAtt ComputeStack.Outputs.VolumeId, '']
+          DB_INSTANCE_ID: !If [ModRds, !GetAtt ComputeStack.Outputs.DbInstanceId, '']
+          CLUSTER_ID: !If [ModAurora, !GetAtt ComputeStack.Outputs.AuroraClusterId, '']
+          ECS_CLUSTER: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsClusterName, '']
+          ECS_SERVICE: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsServiceName, '']
           BACKUP_VAULT: !If [ModBackup, !Ref BackupVault, '']
-          CACHE_SUBNET_GROUP: !If [ModElastiCache, !Ref CacheSubnetGroup, '']
+          CACHE_SUBNET_GROUP: !If [ModElastiCache, !GetAtt NetworkStack.Outputs.CacheSubnetGroupName, '']
           EKS_ROLE_ARN: !If [ModEks, !GetAtt EksRole.Arn, '']
           CACHE_NODE_TYPE: !Ref CacheNodeType
           CACHE_NODES: !Ref CacheNodeCount
@@ -934,11 +672,7 @@ Resources:
       # Waits is never read. Referencing the conditional resources inside !If makes Setup wait for
       # whichever of them exist, which DependsOn cannot do for a resource that may not be created.
       Waits:
-        - !If [ModEc2, !Ref Ec2Instance, '']
-        - !If [ModEc2, !Ref DataVolumeAttachment, '']
-        - !If [ModRds, !Ref DbInstance, '']
-        - !If [ModAurora, !Ref AuroraInstance, '']
-        - !If [ModEcs, !Ref EcsService, '']
+        - !If [UseCompute, !Ref ComputeStack, '']
 
   # Deleted first on stack delete (it depends on everything it must clean before they go).
   Teardown:
@@ -948,11 +682,7 @@ Resources:
       ServiceToken: !GetAtt ManagerFunction.Arn
       Action: teardown
       Waits:
-        - !If [NeedVpc, !Ref Vpc, '']
-        - !If [NeedVpc, !Ref SubnetA, '']
-        - !If [NeedVpc, !Ref SubnetB, '']
-        - !If [NeedVpc, !Ref WorkloadSg, '']
-        - !If [ModElastiCache, !Ref CacheSubnetGroup, '']
+        - !If [NeedVpc, !Ref NetworkStack, '']
         - !If [ModEks, !Ref EksRole, '']
         - !If [ModBackup, !Ref BackupVault, '']
 
@@ -1021,192 +751,52 @@ Resources:
         Input: '{"phase": "down"}'
         RetryPolicy: {MaximumRetryAttempts: 0}
 
-  # Invokes the tiny test function weekly so Lambda also appears in billing.
-  HelloSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModLambda
+  # ================================================================ network (nested stack)
+  # VPC, subnets, internet gateway, security group, DB and cache subnet groups: network.yaml.
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: NeedVpc
     Properties:
-      Name: !Sub '${ResourcePrefix}hello'
-      ScheduleExpression: !Ref UpSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: !GetAtt TestFunction.Arn
-        RoleArn: !GetAtt HelloSchedulerRole.Arn
-        Input: '{}'
+      TemplateURL: !Sub '${NestedTemplateBaseUrl}/network.yaml'
+      Parameters:
+        ResourcePrefix: !Ref ResourcePrefix
+        VpcCidr: !Ref VpcCidr
+        CreateDbSubnetGroup: !If [NeedDbSubnetGroup, 'true', 'false']
+        CreateCacheSubnetGroup: !If [ModElastiCache, 'true', 'false']
 
-  HelloSchedulerRole:
-    Type: AWS::IAM::Role
-    Condition: ModLambda
+  # ================================================================ compute (nested stack)
+  # EC2, EBS, RDS, Aurora, ECS, the inventory Lambda and their start/stop schedules: compute.yaml.
+  ComputeStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: UseCompute
     Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
-      Policies:
-        - PolicyName: invoke-hello
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt TestFunction.Arn}]
-
-  # ================================================================ instance scheduling
-  # EventBridge Scheduler universal targets call the service APIs directly, so EC2, RDS, Aurora and ECS
-  # start and stop on a schedule with no Lambda. The Schedule tag on the resources matches the tag
-  # AWS Instance Scheduler on AWS reads, so that solution can replace these later without retagging.
-  InstanceSchedulerRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
-      Policies:
-        - PolicyName: start-stop
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action: [ec2:StartInstances, ec2:StopInstances]
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
-                Condition: {StringEquals: {'aws:ResourceTag/aws:cloudformation:stack-name': !Ref 'AWS::StackName'}}
-              - Effect: Allow
-                Action: [rds:StartDBInstance, rds:StopDBInstance]
-                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:*'
-              - Effect: Allow
-                Action: [rds:StartDBCluster, rds:StopDBCluster]
-                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:*'
-              - Effect: Allow
-                Action: ecs:UpdateService
-                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${ResourcePrefix}cluster/*'
-
-  Ec2StartSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: StopEc2
-    Properties:
-      Name: !Sub '${ResourcePrefix}ec2-start'
-      ScheduleExpression: !Ref UpSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:ec2:startInstances
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"InstanceIds": ["${Ec2Instance}"]}'
-
-  Ec2StopSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: StopEc2
-    Properties:
-      Name: !Sub '${ResourcePrefix}ec2-stop'
-      ScheduleExpression: !Ref DownSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:ec2:stopInstances
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"InstanceIds": ["${Ec2Instance}"]}'
-
-  RdsStartSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModRds
-    Properties:
-      Name: !Sub '${ResourcePrefix}rds-start'
-      ScheduleExpression: !Ref UpSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:startDBInstance
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
-
-  # Stop runs twice: a manual snapshot taken at the retry slot can block the first attempt.
-  RdsStopSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModRds
-    Properties:
-      Name: !Sub '${ResourcePrefix}rds-stop'
-      ScheduleExpression: !Ref DownSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBInstance
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
-
-  RdsStopRetrySchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModRds
-    Properties:
-      Name: !Sub '${ResourcePrefix}rds-stop-retry'
-      ScheduleExpression: !Ref DownRetrySchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBInstance
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
-
-  AuroraStartSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModAurora
-    Properties:
-      Name: !Sub '${ResourcePrefix}aurora-start'
-      ScheduleExpression: !Ref UpSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:startDBCluster
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
-
-  AuroraStopSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModAurora
-    Properties:
-      Name: !Sub '${ResourcePrefix}aurora-stop'
-      ScheduleExpression: !Ref DownSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBCluster
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
-
-  AuroraStopRetrySchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModAurora
-    Properties:
-      Name: !Sub '${ResourcePrefix}aurora-stop-retry'
-      ScheduleExpression: !Ref DownRetrySchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBCluster
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
-
-  EcsUpSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModEcs
-    Properties:
-      Name: !Sub '${ResourcePrefix}ecs-up'
-      ScheduleExpression: !Ref UpSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"Cluster": "${EcsCluster}", "Service": "${EcsService.Name}", "DesiredCount": ${EcsTaskCount}}'
-
-  EcsDownSchedule:
-    Type: AWS::Scheduler::Schedule
-    Condition: ModEcs
-    Properties:
-      Name: !Sub '${ResourcePrefix}ecs-down'
-      ScheduleExpression: !Ref DownSchedule
-      ScheduleExpressionTimezone: !Ref ScheduleTimezone
-      FlexibleTimeWindow: {Mode: 'OFF'}
-      Target:
-        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
-        RoleArn: !GetAtt InstanceSchedulerRole.Arn
-        Input: !Sub '{"Cluster": "${EcsCluster}", "Service": "${EcsService.Name}", "DesiredCount": 0}'
+      TemplateURL: !Sub '${NestedTemplateBaseUrl}/compute.yaml'
+      Parameters:
+        EnableEc2: !If [ModEc2, 'true', 'false']
+        EnableRds: !If [ModRds, 'true', 'false']
+        EnableAurora: !If [ModAurora, 'true', 'false']
+        EnableEcs: !If [ModEcs, 'true', 'false']
+        EnableLambdaInventory: !If [ModLambda, 'true', 'false']
+        KeepEc2Running: !Ref KeepEc2Running
+        ResourcePrefix: !Ref ResourcePrefix
+        SubnetAId: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SubnetAId, '']
+        SubnetBId: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SubnetBId, '']
+        SubnetAAz: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SubnetAAz, '']
+        SecurityGroupId: !If [NeedVpc, !GetAtt NetworkStack.Outputs.SecurityGroupId, '']
+        DbSubnetGroupName: !If [NeedDbSubnetGroup, !GetAtt NetworkStack.Outputs.DbSubnetGroupName, '']
+        Ec2InstanceType: !Ref Ec2InstanceType
+        LatestAmiId: !Ref LatestAmiId
+        RdsInstanceClass: !Ref RdsInstanceClass
+        AuroraMaxCapacity: !Ref AuroraMaxCapacity
+        EcsTaskCount: !Ref EcsTaskCount
+        InfraDivision: !Ref InfraDivision
+        InfraApplication: !Ref InfraApplication
+        InfraEnv: !Ref InfraEnv
+        InstanceSchedulerTag: !Ref InstanceSchedulerTag
+        ScheduleTimezone: !Ref ScheduleTimezone
+        UpSchedule: !Ref UpSchedule
+        DownSchedule: !Ref DownSchedule
+        DownRetrySchedule: !Ref DownRetrySchedule
 
   # ================================================================ AI workload (nested stack)
   # Bedrock usage generator and Kiro synthetic reports live in ai-workload.yaml.

@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CID test workload, network part (nested stack of cid-test-workload.yaml). One VPC with two public subnets,
+  an internet gateway (no NAT gateway) and a security group with no inbound rules, plus the DB and cache
+  subnet groups when the parent needs them. Created only when a module that needs a VPC is on.
+  DRAFT: not deployed end to end.
+
+Parameters:
+  ResourcePrefix:
+    Type: String
+    Description: Prefix for named resources, passed from the parent.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,14}-$'
+  VpcCidr: {Type: String, Default: 10.250.0.0/24}
+  CreateDbSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: RDS or Aurora is on}
+  CreateCacheSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: ElastiCache is on}
+
+Conditions:
+  MakeDbSubnetGroup: !Equals [!Ref CreateDbSubnetGroup, 'true']
+  MakeCacheSubnetGroup: !Equals [!Ref CreateCacheSubnetGroup, 'true']
+
+Outputs:
+  VpcId: {Value: !Ref Vpc}
+  SubnetAId: {Value: !Ref SubnetA}
+  SubnetBId: {Value: !Ref SubnetB}
+  SubnetAAz: {Value: !GetAtt SubnetA.AvailabilityZone}
+  SubnetIds: {Value: !Join [',', [!Ref SubnetA, !Ref SubnetB]]}
+  SecurityGroupId: {Value: !Ref WorkloadSg}
+  DbSubnetGroupName: {Condition: MakeDbSubnetGroup, Value: !Ref DbSubnetGroup}
+  CacheSubnetGroupName: {Condition: MakeCacheSubnetGroup, Value: !Ref CacheSubnetGroup}
+
+Resources:
+  # ---------------------------------------------------------------- network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}vpc'}]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}igw'}]
+
+  IgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 2, 7]]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-a'}]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 2, 7]]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-b'}]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttachment
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+
+  RouteAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
+
+  RouteAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
+
+  # No ingress. Egress is allowed so Fargate can pull its image.
+  WorkloadSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CID test workload, no inbound
+      VpcId: !Ref Vpc
+
+  # ---------------------------------------------------------------- inventory + rds-usage: RDS
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: MakeDbSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: CID test
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+
+  # ---------------------------------------------------------------- ephemeral resource prerequisites
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: MakeCacheSubnetGroup
+    Properties:
+      Description: CID test
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
