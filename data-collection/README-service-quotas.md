@@ -111,6 +111,24 @@ The `payer_id`, `account_id`, and `region` path segments become **Athena partiti
 | `DatabaseName` | Athena database name | `optimization_data` |
 | `MultiAccountRoleName` | Cross-account IAM role name in member accounts | `Optimization-Data-Multi-Account-Role` |
 
+### Upgrading from v3.14.7 or earlier
+
+Up to v3.14.7 the module's crawler created the Glue tables `service_quotas_data` and `service_quotas_history`.
+From v3.14.8 the module declares both tables itself (`AWS::Glue::Table`). If the old tables still exist, the
+Data Collection stack update fails with `Table already exists` and rolls back the whole stack (other modules show
+`Resource update cancelled`).
+
+Before updating a Data Collection stack that has the Service Quotas module enabled and is on v3.14.7 or earlier:
+
+1. Check that no collection or crawler run is in progress.
+2. Delete the tables `service_quotas_data` and `service_quotas_history` from the Glue database (`optimization_data` by
+   default). The data files in S3 are not removed.
+3. Update the stack right away. If the crawler recreates a table before the update and the update fails again with the
+   same error, delete the table again and rerun the update.
+4. Run the collection. Queries on these tables fail between steps 2 and 4.
+
+Stacks already on v3.14.8 or later do not need this step.
+
 ### IAM Permissions Required in Member Accounts
 The following permissions must be granted in the cross-account role (`deploy-in-linked-account.yaml`):
 - `servicequotas:ListServices`
