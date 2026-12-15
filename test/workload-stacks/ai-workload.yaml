@@ -1,0 +1,912 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CID test workload, AI part (nested stack of cid-test-workload.yaml). Bedrock generator Lambdas call
+  application inference profiles through tagged IAM roles with session tags to produce diverse tagged
+  Bedrock spend; a log bucket and invocation logging feed the bedrock module. A Kiro source bucket plus a
+  synthetic report generator feeds the kiro-user-activity module. Both buckets use the names the
+  from-scratch test expects (bedrock-logs-<account>-<region>, cid-dc-kiro-activity-<account>). The parent decides what is on and passes EnableBedrock / EnableKiro as resolved true/false.
+  DRAFT: not linted or deployed.
+
+Parameters:
+  EnableBedrock: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'Bedrock cost and usage: profiles, tagged roles, generator Lambda, schedules'}
+  EnableKiro: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'kiro-user-activity: source bucket and synthetic report generator'}
+  ResourcePrefix:
+    Type: String
+    Description: Prefix for named resources, passed from the parent.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,14}-$'
+  InfraDivision: {Type: String, Description: 'division tag on non-Bedrock resources'}
+  InfraApplication: {Type: String, Description: 'application tag on non-Bedrock resources'}
+  InfraEnv: {Type: String, Description: 'env tag on non-Bedrock resources'}
+  BedrockCallScale:
+    Type: Number
+    Default: 1
+    Description: Multiplier on every Bedrock generator schedule's call count (0.1 for a trickle, 10 for a lot). Cost scales with it.
+  BedrockModelIdSmall:
+    Type: String
+    Default: us.amazon.nova-micro-v1:0
+    Description: System inference profile ID that the small-model application profiles copy from.
+  BedrockModelIdLarge:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: System inference profile ID that the larger-model application profiles copy from.
+  BedrockFoundationModelArns:
+    Type: String
+    Default: 'arn:aws:bedrock:*::foundation-model/amazon.nova-*'
+    Description: Foundation model ARN pattern (all Regions the cross-Region profile can route to) that the roles may invoke.
+  BedrockSessionUsers:
+    Type: CommaDelimitedList
+    Default: alice,bob,carol,dave,erin,frank,grace,heidi
+    Description: Values for the user session tag. Session tag only, never a resource tag.
+  KiroSyntheticUsers:
+    Type: CommaDelimitedList
+    Default: 'ana@example.com,ben@example.com,chen@example.com,dina@example.com,eli@example.com,fay@example.com,gus@example.com,hana@example.com,ivan@example.com,june@example.com'
+    Description: Synthetic Kiro users for generated user-activity reports.
+  KiroBackfillDays:
+    Type: Number
+    Default: 60
+    Description: Days of synthetic Kiro reports to write when the stack is created.
+  KiroCollectorRoleArn:
+    Type: String
+    Default: ''
+    Description: Role ARN of the kiro-user-activity collector Lambda (stack output LambdaRoleArn in the Data Collection account). Empty skips the read grant.
+
+Conditions:
+  UseBedrock: !Equals [!Ref EnableBedrock, 'true']
+  UseKiro: !Equals [!Ref EnableKiro, 'true']
+  HasKiroCollectorRole: !Not [!Equals [!Ref KiroCollectorRoleArn, '']]
+
+Outputs:
+  KiroSourceBucketName:
+    Condition: UseKiro
+    Value: !Ref KiroBucket
+  BedrockGeneratorFunctionName:
+    Condition: UseBedrock
+    Value: !Ref BedrockGeneratorFunction
+  BedrockLogBucketName:
+    Condition: UseBedrock
+    Value: !Ref BedrockLogBucket
+  BedrockInvocationLoggingApplied:
+    Condition: UseBedrock
+    Value: !GetAtt BedrockInvocationLogging.Applied
+
+Resources:
+  # ================================================================ Bedrock usage generator
+  # Application inference profiles carry the cost allocation tags division, application, env.
+  # IAM roles carry the same three tags as principal tags. The user tag is a session tag only,
+  # passed on AssumeRole. For principal and session tags to reach the CUR, turn on
+  # "Include caller identity (IAM principal) allocation data" in the CUR 2.0 export.
+  ProfRetailChatProd:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}retail-chatbot-prod'
+      Description: Retail chatbot production
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdLarge}'}
+      Tags: [{Key: division, Value: retail}, {Key: application, Value: chatbot}, {Key: env, Value: prod}]
+
+  ProfRetailSearchDev:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}retail-search-dev'
+      Description: Retail search development
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdSmall}'}
+      Tags: [{Key: division, Value: retail}, {Key: application, Value: search}, {Key: env, Value: dev}]
+
+  ProfFinanceSummarizerProd:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}finance-summarizer-prod'
+      Description: Finance summarizer production
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdLarge}'}
+      Tags: [{Key: division, Value: finance}, {Key: application, Value: summarizer}, {Key: env, Value: prod}]
+
+  ProfFinanceFraudStaging:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}finance-fraud-triage-staging'
+      Description: Finance fraud triage staging
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdSmall}'}
+      Tags: [{Key: division, Value: finance}, {Key: application, Value: fraud-triage}, {Key: env, Value: staging}]
+
+  ProfPlatformCodegenDev:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}platform-codegen-dev'
+      Description: Platform codegen development
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdLarge}'}
+      Tags: [{Key: division, Value: platform}, {Key: application, Value: codegen}, {Key: env, Value: dev}]
+
+  ProfPlatformChatStaging:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}platform-chatbot-staging'
+      Description: Platform chatbot staging
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdSmall}'}
+      Tags: [{Key: division, Value: platform}, {Key: application, Value: chatbot}, {Key: env, Value: staging}]
+
+  ProfMarketingContentProd:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}marketing-content-prod'
+      Description: Marketing content production
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdLarge}'}
+      Tags: [{Key: division, Value: marketing}, {Key: application, Value: content}, {Key: env, Value: prod}]
+
+  ProfMarketingSummarizerDev:
+    Type: AWS::Bedrock::ApplicationInferenceProfile
+    Condition: UseBedrock
+    Properties:
+      InferenceProfileName: !Sub '${ResourcePrefix}marketing-summarizer-dev'
+      Description: Marketing summarizer development
+      ModelSource: {CopyFrom: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelIdSmall}'}
+      Tags: [{Key: division, Value: marketing}, {Key: application, Value: summarizer}, {Key: env, Value: dev}]
+
+  # Roles the generator assumes. Principal tags: division, application, env. The user tag arrives as a session tag.
+  BedrockRoleRetailProd:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-retail-prod'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: retail}, {Key: application, Value: chatbot}, {Key: env, Value: prod}]
+
+  BedrockRoleRetailDev:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-retail-dev'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: retail}, {Key: application, Value: search}, {Key: env, Value: dev}]
+
+  BedrockRoleFinanceProd:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-finance-prod'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: finance}, {Key: application, Value: summarizer}, {Key: env, Value: prod}]
+
+  BedrockRoleFinanceStaging:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-finance-staging'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: finance}, {Key: application, Value: fraud-triage}, {Key: env, Value: staging}]
+
+  BedrockRolePlatformDev:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-platform-dev'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: platform}, {Key: application, Value: codegen}, {Key: env, Value: dev}]
+
+  BedrockRoleMarketingProd:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      RoleName: !Sub '${ResourcePrefix}bedrock-marketing-prod'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt BedrockGeneratorRole.Arn}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+      Tags: [{Key: division, Value: marketing}, {Key: application, Value: content}, {Key: env, Value: prod}]
+
+  BedrockGeneratorRole:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: assume-and-invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Wildcard on purpose: the tagged roles trust this role, so naming them here would be circular.
+              - Effect: Allow
+                Action: [sts:AssumeRole, sts:TagSession]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}bedrock-*'
+              # Direct calls with no principal tags, so the dashboard also shows untagged callers.
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+                  - !Ref BedrockFoundationModelArns
+
+  BedrockGeneratorFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseBedrock
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}bedrock-generator'
+      Description: Generates diverse tagged Bedrock usage through application inference profiles and tagged roles
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt BedrockGeneratorRole.Arn
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+      Environment:
+        Variables:
+          USERS: !Join [',', !Ref BedrockSessionUsers]
+          CALL_SCALE: !Ref BedrockCallScale
+          # arn;division;application;env
+          ROLES: !Join
+            - ','
+            - - !Sub '${BedrockRoleRetailProd.Arn};retail;chatbot;prod'
+              - !Sub '${BedrockRoleRetailDev.Arn};retail;search;dev'
+              - !Sub '${BedrockRoleFinanceProd.Arn};finance;summarizer;prod'
+              - !Sub '${BedrockRoleFinanceStaging.Arn};finance;fraud-triage;staging'
+              - !Sub '${BedrockRolePlatformDev.Arn};platform;codegen;dev'
+              - !Sub '${BedrockRoleMarketingProd.Arn};marketing;content;prod'
+          PROFILES: !Join
+            - ','
+            - - !Sub '${ProfRetailChatProd.InferenceProfileArn};retail;chatbot;prod'
+              - !Sub '${ProfRetailSearchDev.InferenceProfileArn};retail;search;dev'
+              - !Sub '${ProfFinanceSummarizerProd.InferenceProfileArn};finance;summarizer;prod'
+              - !Sub '${ProfFinanceFraudStaging.InferenceProfileArn};finance;fraud-triage;staging'
+              - !Sub '${ProfPlatformCodegenDev.InferenceProfileArn};platform;codegen;dev'
+              - !Sub '${ProfPlatformChatStaging.InferenceProfileArn};platform;chatbot;staging'
+              - !Sub '${ProfMarketingContentProd.InferenceProfileArn};marketing;content;prod'
+              - !Sub '${ProfMarketingSummarizerDev.InferenceProfileArn};marketing;summarizer;dev'
+      Code:
+        ZipFile: |
+          import os, json, time, random, logging
+          import boto3
+          from botocore.config import Config
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          KEYS = ('arn', 'division', 'application', 'env')
+          parse = lambda v: [dict(zip(KEYS, x.split(';'))) for x in v.split(',') if x]
+          ROLES, PROFILES = parse(os.environ['ROLES']), parse(os.environ['PROFILES'])
+          USERS = [u for u in os.environ['USERS'].split(',') if u]
+          CFG = Config(retries={'max_attempts': 3, 'mode': 'standard'}, read_timeout=120)
+          sts = boto3.client('sts')
+
+          TOPICS = ['order returns policy', 'quarterly revenue variance', 'a fraud alert with three flagged transactions',
+                    'a Python function that deduplicates records', 'a product launch announcement', 'a database migration plan',
+                    'customer sentiment from support tickets', 'an on-call runbook for a failing queue',
+                    'a SQL query for monthly active users', 'a press release headline set', 'a risk summary for an audit',
+                    'a regex for parsing log lines', 'a weekly status update', 'an FAQ for a billing change']
+          STYLES = ['Explain', 'Summarize', 'Draft', 'Review', 'Rewrite', 'List risks for', 'Write tests for', 'Translate to plain language']
+          FILLER = ('Context: the team shipped several changes across services this quarter, touching billing, '
+                    'search relevance, onboarding and data pipelines. Metrics moved in both directions. ')
+
+          def client_for(role, user, cache):
+              if role is None:
+                  return boto3.client('bedrock-runtime', config=CFG)
+              k = (role['arn'], user)
+              if k not in cache:
+                  c = sts.assume_role(RoleArn=role['arn'], RoleSessionName=('cid-' + user)[:60], DurationSeconds=3600,
+                                      Tags=[{'Key': 'user', 'Value': user}])['Credentials']
+                  cache[k] = boto3.client('bedrock-runtime', config=CFG, aws_access_key_id=c['AccessKeyId'],
+                                          aws_secret_access_key=c['SecretAccessKey'], aws_session_token=c['SessionToken'])
+              return cache[k]
+
+          def pick(items, allowed, key):
+              return [i for i in items if not allowed or i[key] in allowed] or items
+
+          def handler(event, context):
+              rng = random.Random(event.get('seed'))
+              calls = max(1, round(int(event.get('calls', 20)) * float(os.environ.get('CALL_SCALE', '1'))))
+              mode = event.get('mode', 'mixed')                     # converse | stream | mixed
+              tokens = event.get('max_tokens', [64, 128, 256, 512])
+              profiles = pick(pick(pick(PROFILES, event.get('divisions'), 'division'), event.get('envs'), 'env'),
+                              event.get('applications'), 'application')
+              cache, tally = {}, {}
+              ok = fail = 0
+              for _ in range(calls):
+                  if context.get_remaining_time_in_millis() < 45000:
+                      break
+                  prof = rng.choice(profiles)
+                  roles = [r for r in ROLES if r['division'] == prof['division']] if event.get('aligned') else ROLES
+                  direct = rng.random() < float(event.get('direct_ratio', 0.1))
+                  role = None if direct else rng.choice(roles or ROLES)
+                  user = rng.choice(USERS)
+                  prompt = f"{rng.choice(STYLES)} {rng.choice(TOPICS)}."
+                  if rng.random() < float(event.get('long_ratio', 0.2)):
+                      prompt = FILLER * rng.randint(8, 60) + prompt
+                  kw = dict(modelId=prof['arn'], messages=[{'role': 'user', 'content': [{'text': prompt}]}],
+                            system=[{'text': 'Answer concisely.'}],
+                            inferenceConfig={'maxTokens': rng.choice(tokens), 'temperature': rng.choice([0.2, 0.7, 1.0])})
+                  stream = mode == 'stream' or (mode == 'mixed' and rng.random() < 0.35)
+                  try:
+                      c = client_for(role, user, cache)
+                      if stream:
+                          for ev in c.converse_stream(**kw)['stream']:
+                              pass
+                      else:
+                          c.converse(**kw)
+                      ok += 1
+                  except Exception as e:
+                      fail += 1
+                      log.warning('call failed: %s', e)
+                      time.sleep(1)
+                  k = f"{prof['division']}/{prof['application']}/{prof['env']} via " + (f"{role['division']}-{role['env']}" if role else 'direct')
+                  tally[k] = tally.get(k, 0) + 1
+              out = {'ok': ok, 'failed': fail, 'combinations': len(tally), 'top': sorted(tally.items(), key=lambda x: -x[1])[:10]}
+              log.info(json.dumps(out))
+              return out
+
+  BedrockSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt BedrockGeneratorFunction.Arn}]
+
+  # Different shapes across the week so the dashboard has varied divisions, environments, users and token sizes.
+  BedrockDevMorning:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-dev-weekdays'
+      ScheduleExpression: cron(0 14 ? * MON-FRI *)
+      FlexibleTimeWindow: {Mode: 'FLEXIBLE', MaximumWindowInMinutes: 60}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 40, "mode": "mixed", "envs": ["dev", "staging"], "max_tokens": [64, 128, 256], "long_ratio": 0.1}'
+
+  BedrockProdAfternoon:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-prod-weekdays'
+      ScheduleExpression: cron(0 19 ? * MON-FRI *)
+      FlexibleTimeWindow: {Mode: 'FLEXIBLE', MaximumWindowInMinutes: 60}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 60, "mode": "mixed", "envs": ["prod"], "aligned": true, "long_ratio": 0.3, "max_tokens": [128, 256, 512]}'
+
+  BedrockFinanceNightly:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-finance-nightly'
+      ScheduleExpression: cron(30 2 * * ? *)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 80, "mode": "converse", "divisions": ["finance"], "long_ratio": 0.7, "max_tokens": [512, 1024], "direct_ratio": 0}'
+
+  BedrockWeekendLight:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-weekend'
+      ScheduleExpression: cron(0 16 ? * SAT,SUN *)
+      FlexibleTimeWindow: {Mode: 'FLEXIBLE', MaximumWindowInMinutes: 120}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 25, "mode": "stream", "divisions": ["retail", "marketing"]}'
+
+  BedrockMidweekBurst:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-burst'
+      ScheduleExpression: cron(0 20 ? * WED *)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 150, "mode": "mixed", "direct_ratio": 0.25, "long_ratio": 0.4}'
+
+  BedrockMonthStartHeavy:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseBedrock
+    Properties:
+      Name: !Sub '${ResourcePrefix}bedrock-month-start'
+      ScheduleExpression: cron(0 12 1 * ? *)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt BedrockGeneratorFunction.Arn
+        RoleArn: !GetAtt BedrockSchedulerRole.Arn
+        Input: '{"calls": 300, "mode": "mixed", "long_ratio": 0.5, "max_tokens": [256, 512, 1024]}'
+
+  # ================================================================ Bedrock invocation logs
+  # The bedrock module reads model-invocation logs from BedrockSourceBuckets. This bucket has the name the
+  # from-scratch test expects (bedrock-logs-<account>-<region>, logs under AWSLogs/ at the bucket root), and
+  # BedrockInvocationLogging turns on invocation logging to it, so the generator's real calls are logged too.
+  # Invocation logging is one setting per account and Region: a setting that already points somewhere else
+  # is left alone, and on delete the setting is removed only if it still points at this bucket.
+  BedrockLogBucket:
+    Type: AWS::S3::Bucket
+    Condition: UseBedrock
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub 'bedrock-logs-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+
+  BedrockLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseBedrock
+    Properties:
+      Bucket: !Ref BedrockLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Bedrock delivers the logs as its service principal, only for this account and Region.
+          - Sid: AmazonBedrockLogsWrite
+            Effect: Allow
+            Principal: {Service: bedrock.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${BedrockLogBucket.Arn}/AWSLogs/${AWS::AccountId}/BedrockModelInvocationLogs/*'
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike: {'aws:SourceArn': !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:*'}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!Sub '${BedrockLogBucket.Arn}/*', !GetAtt BedrockLogBucket.Arn]
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  BedrockLoggingRole:
+    Type: AWS::IAM::Role
+    Condition: UseBedrock
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "The Bedrock model invocation logging APIs do not support resource-level permissions"
+    Properties:
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: logging-config
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:GetModelInvocationLoggingConfiguration
+                  - bedrock:PutModelInvocationLoggingConfiguration
+                  - bedrock:DeleteModelInvocationLoggingConfiguration
+                Resource: '*'
+              # Empty the bucket on delete so the stack can remove it.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BedrockLogBucket.Arn
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub '${BedrockLogBucket.Arn}/*'
+
+  BedrockLoggingFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseBedrock
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}bedrock-logging'
+      Description: Custom resource. Turns Bedrock model invocation logging on to the test log bucket, and off again on delete
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 300
+      Role: !GetAtt BedrockLoggingRole.Arn
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+      Code:
+        ZipFile: |
+          import logging
+          import boto3
+          import cfnresponse
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          bedrock = boto3.client('bedrock')
+          s3 = boto3.client('s3')
+
+          def points_at(config, bucket):
+              return (config.get('s3Config') or {}).get('bucketName') == bucket
+
+          def empty_bucket(bucket):
+              for page in s3.get_paginator('list_objects_v2').paginate(Bucket=bucket):
+                  objects = [{'Key': o['Key']} for o in page.get('Contents', [])]
+                  if objects:
+                      s3.delete_objects(Bucket=bucket, Delete={'Objects': objects})
+
+          def handler(event, context):
+              bucket = event['ResourceProperties']['BucketName']
+              status, data, reason = cfnresponse.SUCCESS, {'Applied': 'false'}, ''
+              try:
+                  config = bedrock.get_model_invocation_logging_configuration().get('loggingConfig') or {}
+                  if event['RequestType'] in ('Create', 'Update'):
+                      if config and not points_at(config, bucket):
+                          target = (config.get('s3Config') or {}).get('bucketName') or 'CloudWatch Logs'
+                          reason = f'invocation logging already goes to {target}; left unchanged'
+                          log.warning(reason)
+                      else:
+                          bedrock.put_model_invocation_logging_configuration(loggingConfig={
+                              's3Config': {'bucketName': bucket},
+                              'textDataDeliveryEnabled': True,
+                              'imageDataDeliveryEnabled': False,
+                              'embeddingDataDeliveryEnabled': False,
+                          })
+                          data['Applied'] = 'true'
+                          log.info('invocation logging on to %s', bucket)
+                  else:  # Delete
+                      if points_at(config, bucket):
+                          bedrock.delete_model_invocation_logging_configuration()
+                          log.info('invocation logging removed')
+                      empty_bucket(bucket)
+              except Exception as exc:  # pylint: disable=broad-exception-caught
+                  status, reason = cfnresponse.FAILED, repr(exc)[:500]
+                  log.exception('failed')
+              cfnresponse.send(event, context, status, data, f'bedrock-logging-{bucket}', reason=reason)
+
+  # Bedrock checks it can write to the bucket when logging is turned on, so the policy must exist first.
+  BedrockInvocationLogging:
+    Type: Custom::BedrockInvocationLogging
+    Condition: UseBedrock
+    DependsOn: [BedrockLogBucketPolicy]
+    Properties:
+      ServiceToken: !GetAtt BedrockLoggingFunction.Arn
+      BucketName: !Ref BedrockLogBucket
+
+  # ================================================================ Kiro usage
+  # Real Kiro writes per-user daily reports to this bucket once you point the Kiro console at it
+  # (Kiro > Settings > user activity report). A subscription is still needed for real usage.
+  # Until then, a synthetic generator writes reports in the same layout and column format, so the
+  # kiro-user-activity module and its dashboard have data. Synthetic files are named synthetic-*.csv.
+  KiroBucket:
+    Type: AWS::S3::Bucket
+    Condition: UseKiro
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      # Default name the from-scratch test expects (KIRO_SOURCE_BUCKETS). No Region in it: one per account.
+      BucketName: !Sub 'cid-dc-kiro-activity-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+
+  KiroBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseKiro
+    Properties:
+      Bucket: !Ref KiroBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: KiroLogsWrite
+            Effect: Allow
+            Principal: {Service: !Sub 'q.${AWS::URLSuffix}'}
+            Action: [s3:PutObject, s3:PutObjectAcl, s3:GetObject, s3:ListBucket]
+            Resource: [!Sub '${KiroBucket.Arn}/kiro/*', !GetAtt KiroBucket.Arn]
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!Sub '${KiroBucket.Arn}/*', !GetAtt KiroBucket.Arn]
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - !If
+            - HasKiroCollectorRole
+            - Sid: AllowCIDKiroDataCollectionRead
+              Effect: Allow
+              Principal: {AWS: !Ref KiroCollectorRoleArn}
+              Action: s3:GetObject
+              Resource: !Sub '${KiroBucket.Arn}/kiro/*'
+            - !Ref AWS::NoValue
+          - !If
+            - HasKiroCollectorRole
+            - Sid: AllowCIDKiroDataCollectionList
+              Effect: Allow
+              Principal: {AWS: !Ref KiroCollectorRoleArn}
+              Action: s3:ListBucket
+              Resource: !GetAtt KiroBucket.Arn
+              Condition: {StringLike: {'s3:prefix': 'kiro/*'}}
+            - !Ref AWS::NoValue
+
+  KiroSyntheticRole:
+    Type: AWS::IAM::Role
+    Condition: UseKiro
+    Properties:
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${KiroBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt KiroBucket.Arn
+
+  KiroSyntheticFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseKiro
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}kiro-synthetic'
+      Description: Writes synthetic Kiro user-activity CSV reports in the layout the kiro-user-activity module reads
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt KiroSyntheticRole.Arn
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+      Environment:
+        Variables:
+          BUCKET: !Ref KiroBucket
+          PREFIX: kiro/
+          USERS: !Join [',', !Ref KiroSyntheticUsers]
+          ACCOUNT_ID: !Ref AWS::AccountId
+          BACKFILL_DAYS: !Ref KiroBackfillDays
+      Code:
+        ZipFile: |
+          import os, io, csv, uuid, random, hashlib, logging, datetime
+          import boto3
+          import cfnresponse
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          s3 = boto3.client('s3')
+          E = os.environ
+          BUCKET, PREFIX, ACCT, REGION = E['BUCKET'], E['PREFIX'], E['ACCOUNT_ID'], os.environ['AWS_REGION']
+          USERS = [u for u in E['USERS'].split(',') if u]
+          # tier: (monthly credits included, overage allowed, share of users)
+          TIERS = {'KIRO_PRO': 1000, 'KIRO_PRO_PLUS': 2000, 'KIRO_POWER': 10000}
+          MODELS = {'claude_sonnet_4.5': 1.0, 'claude_haiku_4.5': 0.4, 'claude_opus_4.5': 2.2, 'auto': 0.8}
+          HEADER = ['Date', 'UserId', 'Client_Type', 'Chat_Conversations', 'Credits_Used', 'Overage_Cap',
+                    'Overage_Credits_Used', 'Overage_Enabled', 'ProfileId', 'Subscription_Tier', 'Total_Messages',
+                    'New_User', 'User_Email'] + [m + '_messages' for m in MODELS]
+
+          def user_profile(email):
+              h = int(hashlib.sha256(email.encode()).hexdigest(), 16)
+              r = random.Random(h)
+              tier = r.choices(list(TIERS), weights=[5, 3, 2])[0]
+              return {'email': email, 'id': str(uuid.UUID(int=h % (1 << 128))), 'tier': tier,
+                      'activity': r.uniform(0.3, 1.0), 'cli_share': r.uniform(0, 0.6),
+                      'overage': r.random() < 0.6, 'cap': r.choice([0, 100, 500]),
+                      'fav': r.sample(list(MODELS), k=r.randint(1, 3)),
+                      'join': datetime.date.today() - datetime.timedelta(days=r.randint(5, 120))}
+
+          def day_rows(day, profiles):
+              """Simulate the month up to `day` so credits and overage accumulate like a real allotment."""
+              out = []
+              first = day.replace(day=1)
+              used = {p['email']: 0.0 for p in profiles}
+              d = first
+              while d <= day:
+                  for p in profiles:
+                      rng = random.Random(f"{d}|{p['email']}")
+                      weekend = d.weekday() >= 5
+                      if d < p['join'] or rng.random() > p['activity'] * (0.25 if weekend else 1.0):
+                          continue
+                      msgs = {m: 0 for m in MODELS}
+                      for _ in range(rng.randint(1, 4)):
+                          m = rng.choice(p['fav'] + ['auto'])
+                          msgs[m] += rng.randint(3, 40)
+                      total = sum(msgs.values())
+                      credits = round(sum(n * MODELS[m] * rng.uniform(0.6, 1.4) for m, n in msgs.items()), 2)
+                      before = used[p['email']]
+                      used[p['email']] += credits
+                      over = max(0.0, used[p['email']] - max(before, TIERS[p['tier']]))
+                      if d == day:
+                          client = 'KIRO_CLI' if rng.random() < p['cli_share'] else 'KIRO_IDE'
+                          out.append([d.isoformat(), p['id'], client, rng.randint(1, 12), credits,
+                                      p['cap'], round(over, 2) if p['overage'] else 0, str(p['overage']).lower(),
+                                      f"arn:aws:codewhisperer:us-east-1:{ACCT}:profile/{p['id'][:12].upper()}",
+                                      p['tier'], total, str(d == p['join']).lower(), p['email']]
+                                     + [msgs[m] for m in MODELS])
+                  d += datetime.timedelta(days=1)
+              return out
+
+          def write_day(day, profiles):
+              rows = day_rows(day, profiles)
+              if not rows:
+                  return 0
+              buf = io.StringIO()
+              w = csv.writer(buf)
+              w.writerow(HEADER)
+              w.writerows(rows)
+              key = f"{PREFIX}AWSLogs/{ACCT}/KiroLogs/user_report/{REGION}/{day:%Y/%m/%d}/synthetic-{day.isoformat()}.csv"
+              s3.put_object(Bucket=BUCKET, Key=key, Body=buf.getvalue().encode(), ContentType='text/csv')
+              return len(rows)
+
+          def write_range(days_back):
+              profiles = [user_profile(u) for u in USERS]
+              today = datetime.datetime.utcnow().date()
+              n = 0
+              for i in range(days_back, 0, -1):
+                  n += write_day(today - datetime.timedelta(days=i), profiles)
+              return n
+
+          def empty_bucket():
+              for page in s3.get_paginator('list_objects_v2').paginate(Bucket=BUCKET):
+                  objs = [{'Key': o['Key']} for o in page.get('Contents', [])]
+                  if objs:
+                      s3.delete_objects(Bucket=BUCKET, Delete={'Objects': objs})
+
+          def handler(event, context):
+              if 'RequestType' in event:
+                  status, reason = cfnresponse.SUCCESS, ''
+                  try:
+                      if event['RequestType'] in ('Create', 'Update'):
+                          log.info('rows written: %s', write_range(int(E['BACKFILL_DAYS'])))
+                      elif event['RequestType'] == 'Delete':
+                          empty_bucket()
+                  except Exception as e:
+                      status, reason = cfnresponse.FAILED, repr(e)[:500]
+                  cfnresponse.send(event, context, status, {}, 'kiro-synthetic', reason=reason)
+                  return
+              # Scheduled run: rewrite the most recent days. Output is deterministic per day, so reruns are idempotent.
+              return {'rows': write_range(int(event.get('days_back', 2)))}
+
+  # Backfills history on create and empties the bucket on delete. Deleted before the bucket, so delete succeeds.
+  KiroSyntheticSeed:
+    Type: Custom::KiroSyntheticSeed
+    Condition: UseKiro
+    DependsOn: [KiroBucket, KiroBucketPolicy]
+    Properties:
+      ServiceToken: !GetAtt KiroSyntheticFunction.Arn
+      BackfillDays: !Ref KiroBackfillDays
+
+  KiroSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: UseKiro
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt KiroSyntheticFunction.Arn}]
+
+  # Real Kiro generates reports around 02:00 UTC; this writes the previous days at 02:10 UTC.
+  KiroSyntheticDaily:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseKiro
+    Properties:
+      Name: !Sub '${ResourcePrefix}kiro-synthetic-daily'
+      ScheduleExpression: cron(10 2 * * ? *)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt KiroSyntheticFunction.Arn
+        RoleArn: !GetAtt KiroSchedulerRole.Arn
+        Input: '{"days_back": 2}'

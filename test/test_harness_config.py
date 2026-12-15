@@ -12,6 +12,9 @@ collection account and the management (payer) account(s). Every module is always
       bucket_prefix: cid-data-
       regions_in_scope: us-east-1,eu-west-1
       region: us-east-1             # optional, otherwise the AWS CLI profile's region
+      teardown_before: no           # ask | yes | no: remove stacks left from an earlier run before deploying
+      teardown_after: ask           # ask | yes | no: remove the stacks after the tests (ask = y/N prompt, as before)
+                                    # any case; also y/n, true/false, on/off, 1/0; ask also a, prompt
     profiles:
       main-dev:
         data_collection: {aws_profile: cid-dev-finops, account_id: '111111111111'}
@@ -37,7 +40,25 @@ DEFAULTS = {
     'bucket_prefix': 'cid-data-',
     'regions_in_scope': 'us-east-1,eu-west-1',
     'region': None,
+    'teardown_before': 'no',   # no: deploy over whatever exists, as before
+    'teardown_after': 'ask',   # ask: the y/N prompt after the tests, as before
 }
+# Accepted spellings, compared case-insensitively. YAML may also hand over a bool (yes/no/true/false/on/off) or 0/1.
+TEARDOWN_ALIASES = {
+    'no': {'n', 'no', 'false', 'f', 'off', '0'},
+    'yes': {'y', 'yes', 'true', 't', 'on', '1'},
+    'ask': {'a', 'ask', 'prompt'},
+}
+
+
+def _teardown_choice(key, raw):
+    """Resolve a teardown_* value to 'yes', 'no' or 'ask'."""
+    text = ('yes' if raw else 'no') if isinstance(raw, bool) else str(raw).strip().lower()
+    for choice, spellings in TEARDOWN_ALIASES.items():
+        if text in spellings:
+            return choice
+    accepted = '; '.join(f'{c}: {", ".join(sorted(s))}' for c, s in TEARDOWN_ALIASES.items())
+    raise SystemExit(f'{CONFIG_FILE.name}: {key} {raw!r} is not recognised. Use {accepted} (any case)')
 PROFILE_KEYS = set(DEFAULTS) | {'description', 'data_collection', 'management'}
 
 
@@ -66,6 +87,8 @@ def _load():
     for m in settings['management']:
         if not m.get('aws_profile'):
             raise SystemExit(f'{CONFIG_FILE.name}: every management entry needs an aws_profile ({m})')
+    for key in ('teardown_before', 'teardown_after'):
+        settings[key] = _teardown_choice(key, settings[key])
     return settings
 
 
@@ -75,6 +98,16 @@ BUCKET_PREFIX = SETTINGS['bucket_prefix']
 REGIONS = SETTINGS['regions_in_scope']
 DATA_COLLECTION = SETTINGS['data_collection']
 MANAGEMENT = SETTINGS['management']  # empty: the data collection account is the management account
+TEARDOWN_BEFORE = SETTINGS['teardown_before']  # 'yes' | 'no' | 'ask', already resolved
+TEARDOWN_AFTER = SETTINGS['teardown_after']    # the --no-teardown option still skips it
+
+
+def teardown(when):
+    """(run, ask) for when='before' or 'after'. run=False: skip; ask=True: y/N prompt before deleting."""
+    if when not in ('before', 'after'):
+        raise ValueError(f"teardown(): when must be 'before' or 'after', not {when!r}")
+    choice = TEARDOWN_BEFORE if when == 'before' else TEARDOWN_AFTER
+    return choice != 'no', choice == 'ask'
 
 # The tests use the default boto3 session everywhere; point it at the data collection account.
 if DATA_COLLECTION.get('aws_profile'):
@@ -111,7 +144,8 @@ def _check_identities():
 if CONFIG_FILE.exists():
     _check_identities()
     print(f'{CONFIG_FILE.name}: profile {SETTINGS["profile"]}, data collection {DATA_COLLECTION["account_id"]}, '
-          f'management {management_account_ids(DATA_COLLECTION["account_id"])}, prefix {PREFIX}', file=sys.stderr)
+          f'management {management_account_ids(DATA_COLLECTION["account_id"])}, prefix {PREFIX}, '
+          f'teardown before {TEARDOWN_BEFORE} / after {TEARDOWN_AFTER}', file=sys.stderr)
 
 
 if __name__ == '__main__':

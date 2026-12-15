@@ -489,16 +489,17 @@ def trigger_update(account_id):
     launch_(state_machine_arns, lambda_arns, lambda_norun_arns, wait=True)
 
 
-def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue):
-
-    try:
-        choice = input('Run teardown and delete all stacks? (y/N): ')
-        if choice.lower() != 'y':
-            logger.info('Teardown skipped')
+def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=True):
+    ''' delete the stacks, data and tables. ask=False skips the y/N prompt (teardown_before/after: yes in the config) '''
+    if ask:
+        try:
+            choice = input('Run teardown and delete all stacks? (y/N): ')
+            if choice.lower() != 'y':
+                logger.info('Teardown skipped')
+                return
+        except EOFError:
+            logger.info('Non-interactive mode, skipping teardown')
             return
-    except EOFError:
-        logger.info('Non-interactive mode, skipping teardown')
-        return
 
     try:
         clean_bucket(s3=s3, s3client=s3client, account_id=account_id)

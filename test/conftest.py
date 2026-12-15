@@ -104,8 +104,13 @@ def mode(request):
 
 @pytest.fixture(scope='session', autouse=True)
 def prepare_setup(athena, cloudformation, s3, s3client, account_id, org_unit_id, bucket, start_time, mode, glue):
+    run, ask = cfg.teardown('before')  # test-harness.config.yaml: remove stacks left from an earlier run first
+    if run:
+        logger.info('teardown_before: removing stacks from an earlier run')
+        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue, ask=ask)
     yield prepare_stacks(cloudformation=cloudformation, account_id=account_id, org_unit_id=org_unit_id, bucket=bucket, s3=s3, s3client=s3client)
 
     mode = pytest.params.get('mode', mode)
-    if mode != "no-teardown":
-        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue)
+    run, ask = cfg.teardown('after')
+    if mode != "no-teardown" and run:
+        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue, ask=ask)
