@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Retrieves AWS DevOps Agent operational data across the AWS organization
+Description: Retrieves AWS Ops Agent operational data across the AWS organization
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -36,7 +36,7 @@ Metadata:
           - Boto3LayerArn
     ParameterLabels:
       RegionsInScope:
-        default: 'AWS Regions to collect DevOps Agent data from'
+        default: 'AWS Regions to collect Ops Agent data from'
       Schedule:
         default: 'Collection schedule'
       TaskLookbackDays:
@@ -68,7 +68,7 @@ Parameters:
   CFDataName:
     Type: String
     Description: The name of what this cf is doing.
-    Default: devops-agent
+    Default: ops-agent
   GlueRoleARN:
     Type: String
     Description: Arn for the Glue Crawler role
@@ -106,7 +106,7 @@ Parameters:
     Default: ''
   RegionsInScope:
     Type: String
-    Description: "Comma-separated list of AWS regions where Agent Spaces exist (DevOps Agent is regional). Ex: us-east-1,us-west-2,eu-west-1"
+    Description: "Comma-separated list of AWS regions where Agent Spaces exist (Ops Agent is regional). Ex: us-east-1,us-west-2,eu-west-1"
     Default: us-east-1
   TaskLookbackDays:
     Type: Number
@@ -199,16 +199,16 @@ Resources:
         - !Ref AWS::NoValue
       Code:
         ZipFile: |
-          """ CID Data Collection - AWS DevOps Agent module Lambda.
+          """ CID Data Collection - AWS Ops Agent module Lambda.
 
-          Collects, per linked account and region, from the DevOps Agent API only:
+          Collects, per linked account and region, from the Ops Agent API only:
             tasks            one row per backlog task (investigation, evaluation, system learning, custom, ...)
                              joined with its primary execution, plus one row per chat discovered in task journals
             journal-records  one row per journal record of recently active executions, with the fields the
                              dashboard needs promoted to columns (the full record content is not kept; truncated
                              message, finding and title text is, see INCLUDE_MESSAGE_TEXT)
             tool-usage       one row per tool invocation found in journal messages, with the matching result
-            account-usage    one row per account and region: monthly DevOps Agent hours by category
+            account-usage    one row per account and region: monthly Ops Agent hours by category
 
           Chats: the API lists chats for the calling identity only, so an account-wide collector cannot
           enumerate them. The agent's own System Learning tasks call `list_power_chat_sessions`, whose
@@ -353,7 +353,7 @@ Resources:
                       collect_region(client, region, ctx, files, counts)
                       counts["regions_collected"] += 1
                   except RegionSkipped as skip:
-                      # Not an error: accounts or regions without DevOps Agent must not fail the account map (and skip the crawler).
+                      # Not an error: accounts or regions without Ops Agent must not fail the account map (and skip the crawler).
                       logger.warning(f"[{account_id}/{region}] skipped, {skip}")
                       counts[skip.reason] += 1
                   except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -369,9 +369,9 @@ Resources:
                           errors.append(f"{region}: upload of {ds} failed")
               logger.info(f"[{account_id}] done: {dict(counts)}")
               # Raise only for data loss (upload failed) or when unexpected errors left nothing collected, so the state machine
-              # records an error for this account. Accounts and regions without DevOps Agent are skipped, not failed.
+              # records an error for this account. Accounts and regions without Ops Agent are skipped, not failed.
               if counts["upload_errors"] or (counts["region_errors"] and not counts["regions_collected"]):
-                  raise RuntimeError(f"[{account_id}] DevOps Agent collection failed: {'; '.join(errors)[:900]}")
+                  raise RuntimeError(f"[{account_id}] Ops Agent collection failed: {'; '.join(errors)[:900]}")
               return {"statusCode": 200, "body": {**dict(counts), "errors": errors}}
 
 
@@ -385,11 +385,11 @@ Resources:
               try:
                   spaces = paginate(client, "list_agent_spaces", "agentSpaces", maxResults=100)
               except EndpointConnectionError as exc:
-                  raise RegionSkipped("regions_unsupported", "no DevOps Agent endpoint in this region") from exc
+                  raise RegionSkipped("regions_unsupported", "no Ops Agent endpoint in this region") from exc
               except ClientError as exc:
                   if error_code(exc) not in ACCESS_DENIED_CODES:
                       raise
-                  raise RegionSkipped("regions_not_enabled", "no aidevops permission (IncludeDevOpsAgentModule=no in this account?)") from exc
+                  raise RegionSkipped("regions_not_enabled", "no aidevops permission (IncludeOpsAgentModule=no in this account?)") from exc
               logger.info(f"[{base['account_id']}/{region}] {len(spaces)} agent space(s)")
               counts["agent_spaces"] += len(spaces)
               collect_account_usage(client, base, files, counts, has_spaces=bool(spaces))
@@ -402,7 +402,7 @@ Resources:
 
           def collect_account_usage(client, base, files, counts, has_spaces=True):
               """ Monthly usage hours; account + region scoped. Written for regions with Agent Spaces or non-zero hours, so the
-              many regions in RegionsInScope without DevOps Agent don't add rows of zeros. """
+              many regions in RegionsInScope without Ops Agent don't add rows of zeros. """
               tag = f"[{base['account_id']}/{base['region']}]"
               try:
                   usage = client.get_account_usage()
@@ -1192,7 +1192,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_tasks_data
+        Name: ops_agent_tasks_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1240,7 +1240,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_journal_records_data
+        Name: ops_agent_journal_records_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1291,7 +1291,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_tool_usage_data
+        Name: ops_agent_tool_usage_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1346,7 +1346,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_account_usage_data
+        Name: ops_agent_account_usage_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
