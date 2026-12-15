@@ -278,6 +278,7 @@ Resources:
           import boto3
           from botocore.config import Config
           import concurrent.futures
+          import threading
 
           BUCKET = os.environ['BUCKET_NAME']
           ROLE_NAME = os.environ['ROLE_NAME']
@@ -309,12 +310,15 @@ Resources:
               if services_filter:
                   logger.info(f"Service filter active: {services_filter}")
 
+              started = time.time()
               try:
                   deadline = time.time() + context.get_remaining_time_in_millis() / 1000 - LAMBDA_TIME_RESERVE
                   main(account, ROLE_NAME, MODULE_NAME, BUCKET, regions, services_filter, deadline)
               except Exception as exc: #pylint: disable=broad-exception-caught
                   logger.error(f'Error in account {account}: {exc}')
                   raise
+              finally:
+                  logger.info(f"invocation_summary account={account.get('account_id')} elapsed_s={time.time() - started:.1f} remaining_s={context.get_remaining_time_in_millis() / 1000:.0f}")
 
               return {'statusCode': 200}
 
@@ -463,13 +467,52 @@ Resources:
               return record
 
           REGION_WORKERS = 4  # process up to 4 regions concurrently
+          PROGRESS_EVERY = 50  # log progress every N services while listing quotas
+
+          class ApiStats:
+              """Counts the Service Quotas API calls of one region, their retries and the time spent in them.
+              Only feeds the phase_timings log line; it doesn't change what is collected."""
+              def __init__(self):
+                  self._lock = threading.Lock()
+                  self.calls = 0
+                  self.retries = 0
+                  self.seconds = 0.0
+
+              def before_call(self, context, **kwargs): #pylint: disable=unused-argument
+                  context['sq_call_started'] = time.time()
+
+              def after_call(self, parsed, context, **kwargs): #pylint: disable=unused-argument
+                  elapsed = time.time() - context.get('sq_call_started', time.time())
+                  retries = ((parsed or {}).get('ResponseMetadata') or {}).get('RetryAttempts', 0)
+                  with self._lock:
+                      self.calls += 1
+                      self.retries += retries
+                      self.seconds += elapsed
 
           def collect_region(args):
               region, account_id, payer_id, session, module_name, bucket, collection_date, services_filter, deadline = args
               s3_client = boto3.client("s3")
               logger.info(f"Processing account {account_id} in region {region}")
+              stats = ApiStats()
+              timings = {}
+              region_started = time.time()
+              mark = region_started
+              status = 'ok'
+              services_count = 0
+              quotas_count = 0
+              with_util = 0
+              report_ok = 0
+
+              def lap(name):
+                  nonlocal mark
+                  now = time.time()
+                  timings[name] = now - mark
+                  mark = now
+
               try:
                   sq_client = session.client("service-quotas", region_name=region, config=config)
+                  sq_client.meta.events.register('before-call', stats.before_call)
+                  sq_client.meta.events.register('after-call', stats.after_call)
 
                   # 1. Quota change history
                   quota_history = []
@@ -485,26 +528,35 @@ Resources:
                           ContentType='application/json'
                       )
                       logger.info(f"Uploaded {len(quota_history)} history records for {region}")
+                  lap('history_s')
 
                   # 2. Start the native utilization report; AWS builds it while we list quotas below
                   report_started_at = time.time()
                   report_id = start_utilization_report(sq_client)
+                  lap('report_start_s')
 
                   # 3. Full quota list via ListServices + ListServiceQuotas (parallel)
                   services = get_all_services(sq_client)
+                  lap('list_services_s')
                   # Apply service filter from payload if specified
                   if services_filter:
                       services = [s for s in services if s['ServiceCode'] in services_filter]
                       logger.info(f"Service filter applied: collecting {len(services)} services ({services_filter})")
+                  services_count = len(services)
                   service_args = [(s, i, len(services), sq_client) for i, s in enumerate(services, 1)]
                   all_quotas = []
                   with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as executor:
-                      for result in executor.map(process_service_worker, service_args):
+                      for done, result in enumerate(executor.map(process_service_worker, service_args), 1):
                           all_quotas.extend(result)
+                          if done % PROGRESS_EVERY == 0 and done < len(services):
+                              logger.info(f"progress account={account_id} region={region} services_done={done}/{len(services)} elapsed_s={time.time() - mark:.0f} api_calls={stats.calls} api_retries={stats.retries}")
                   logger.info(f"Collected {len(all_quotas)} total quotas across all services in {region}")
+                  lap('list_quotas_s')
 
                   # 3b. Collect the utilization report (waits only for whatever time is left)
                   utilization = get_utilization_report(sq_client, report_id, report_started_at, deadline)
+                  report_ok = 1 if utilization else 0
+                  lap('report_wait_s')
 
                   # 4. Enrich: merge quota list with native utilization data
                   seen = {}
@@ -514,6 +566,8 @@ Resources:
                       record['collection_date'] = collection_date
                       seen[key] = record
                   final_quotas = list(seen.values())
+                  quotas_count = len(final_quotas)
+                  lap('enrich_s')
 
                   # 5. Write to S3
                   if final_quotas:
@@ -525,9 +579,17 @@ Resources:
                       )
                       with_util = sum(1 for q in final_quotas if q.get('Utilization') is not None)
                       logger.info(f"Uploaded {len(final_quotas)} quota records for {region} ({with_util} with utilization data)")
+                  lap('write_s')
 
               except Exception as e: #pylint: disable=broad-exception-caught
+                  status = 'error'
                   logger.error(f"Error processing region {region} for account {account_id}: {e}")
+              finally:
+                  # One line per region with the time of each step, to see where a slow account spends its time.
+                  # A Lambda killed by its timeout never reaches this line; the progress lines above show how far it got.
+                  steps = ' '.join(f"{name}={value:.1f}" for name, value in timings.items())
+                  to_deadline = f"{deadline - time.time():.0f}" if deadline else 'n/a'
+                  logger.info(f"phase_timings account={account_id} region={region} status={status} {steps} total_s={time.time() - region_started:.1f} services={services_count} quotas={quotas_count} with_util={with_util} report_ok={report_ok} api_calls={stats.calls} api_retries={stats.retries} api_s={stats.seconds:.1f} to_deadline_s={to_deadline}")
 
           def main(account, role_name, module_name, bucket, regions, services_filter=None, deadline=None):
               s3_client = boto3.client("s3") #pylint: disable=unused-variable
