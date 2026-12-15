@@ -122,7 +122,7 @@ Parameters:
     MaxValue: 90
   IncludeMessageText:
     Type: String
-    Description: "Store free text from the agent's journal: user and agent message previews (500 chars), task, chat and finding titles, finding and mitigation text (2,000 chars) and tool error messages (200 chars). This is customer chat and incident content. Set to 'no' to write these columns as null; counts, statuses, tool names, error classes and resource ARNs are still collected."
+    Description: "Store free text from the agent's journal: user and agent message previews (500 chars), task, chat and finding titles, finding and mitigation text (2,000 chars) and tool error messages (200 chars). This is customer chat and incident content. Set to 'no' to write these columns as null; counts, text lengths, statuses, tool names, error classes and resource ARNs are still collected."
     AllowedValues: ['yes', 'no']
     Default: 'yes'
 
@@ -216,7 +216,8 @@ Resources:
           ListJournalRecords and stored as task_type CHAT. Coverage is best effort.
 
           Free text (message previews, finding and task titles, finding text, tool error messages) is stored truncated
-          unless INCLUDE_MESSAGE_TEXT is "no", in which case those columns are written as null.
+          unless INCLUDE_MESSAGE_TEXT is "no", in which case those columns are written as null. journal-records keeps
+          text_length (characters of text in the record) either way, so message counts don't depend on the text.
 
           Invoked by the CID main state machine with {"account": "<json>", "params": ...}.
           """
@@ -650,7 +651,7 @@ Resources:
                       "record_type": record.get("recordType") or "",
                       "created_at": iso(record.get("createdAt")),
                       "user_type": user_ref.get("userType"),
-                      "message_role": None, "agent_name": None, "text_preview": None,
+                      "message_role": None, "agent_name": None, "text_preview": None, "text_length": 0,
                       "tool_use_count": 0, "tool_error_count": 0,
                       "title": None, "text": None, "finding_type": None, "resolution": None, "resolution_reason": None,
                       "related_resources": [], "supporting_observations": None, "plan_steps": None,
@@ -661,7 +662,7 @@ Resources:
                           promote_message(row, message, tool_results, result, space_ctx["agent_space_id"], run)
                       elif row["record_type"] == "usage_metrics":
                           row["agent_name"] = (content.get("metadata") or {}).get("agent_name")
-                          row["text_preview"] = (content.get("message") or "")[:TEXT_PREVIEW_LEN] or None
+                          set_preview(row, content.get("message") or "")
                       elif row["record_type"] in FINDING_RECORD_TYPES:
                           promote_finding(row, content)
                       elif row["record_type"] in ("skill_reference", "custom_agent_reference"):
@@ -669,11 +670,18 @@ Resources:
                           row["text"] = first_str(content, ("knowledge_item_id",))
                       else:
                           row["title"] = first_str(content, ("title", "name"))
-                          row["text_preview"] = summary_text(content)[:TEXT_PREVIEW_LEN] or None
+                          set_preview(row, summary_text(content))
                   elif isinstance(content, str):
-                      row["text_preview"] = content[:TEXT_PREVIEW_LEN] or None
+                      set_preview(row, content)
                   result["journal_rows"].append(row)
               link_logs_query_stats(result["tool_rows"], run["execution_id"])
+
+
+          def set_preview(row, text):
+              """ text_preview keeps the first TEXT_PREVIEW_LEN characters; text_length is the full length and is kept when
+              INCLUDE_MESSAGE_TEXT is "no", so views can still tell a user message from a tool result and count messages. """
+              row["text_preview"] = text[:TEXT_PREVIEW_LEN] or None
+              row["text_length"] = len(text)
 
 
           def link_logs_query_stats(tool_rows, execution_id):
@@ -718,7 +726,7 @@ Resources:
               role = message.get("role")
               texts, tool_uses = extract_blocks(message.get("content"))
               row["message_role"] = role
-              row["text_preview"] = "\n".join(texts)[:TEXT_PREVIEW_LEN] or None
+              set_preview(row, "\n".join(texts))
               errors = 0
               for use in tool_uses:
                   status, text = tool_results.get(use.get("id"), (None, ""))
@@ -859,7 +867,7 @@ Resources:
                   row["plan_steps"] = len(plan) if isinstance(plan, list) else None
               else:
                   row["text"] = (first_str(content, ("description", "text", "summary", "evaluation_summary", "investigation_summary", "message")) or "")[:TEXT_LEN] or None
-              row["text_preview"] = (row["text"] or row["title"] or "")[:TEXT_PREVIEW_LEN] or None
+              set_preview(row, row["text"] or row["title"] or "")
               row["finding_type"] = {"root_cause": "Root cause", "cause": "Cause", "hypothesis": "Hypothesis"}.get(content.get("finding_type"), content.get("finding_type"))
               row["resolution"] = {"ruled_in_as_cause": "Ruled in", "ruled_out": "Ruled out"}.get(content.get("resolution"), "Open" if content.get("finding_type") else None)
               row["resolution_reason"] = (content.get("resolution_reason") or "")[:400] or None
@@ -1261,6 +1269,7 @@ Resources:
             - { Name: message_role, Type: string }
             - { Name: agent_name, Type: string }
             - { Name: text_preview, Type: string }
+            - { Name: text_length, Type: int }
             - { Name: tool_use_count, Type: int }
             - { Name: tool_error_count, Type: int }
             - { Name: title, Type: string }

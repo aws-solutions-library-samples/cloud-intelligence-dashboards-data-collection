@@ -1,10 +1,10 @@
-# AWS DevOps Agent Data Collection Module
+# AWS Ops Agent (DevOps Agent) Data Collection Module
 
 ## Overview
 
-The DevOps Agent module collects operational data from [AWS DevOps Agent](https://aws.amazon.com/devops-agent/) across all accounts and regions in your AWS Organization: backlog tasks (investigations, evaluations, system learning, release readiness reviews, custom agents) with their executions, the **journal records** the agent writes while it works, every tool call it made, chats discovered through those journals, and the monthly agent hours per account.
+The DevOps Agent module collects operational data from [AWS Ops Agent](https://aws.amazon.com/devops-agent/) (formerly AWS DevOps Agent; the API, IAM prefix and resource names still say `devops-agent` / `aidevops`) across all accounts and regions in your AWS Organization: backlog tasks (investigations, evaluations, system learning, release readiness reviews, custom agents) with their executions, the **journal records** the agent writes while it works, every tool call it made, chats discovered through those journals, and the monthly agent hours per account.
 
-The result is a queryable record of what the agent did, in which account and Agent Space, with which tools, what it found and what it proposed. It feeds the **AWS DevOps Agent Dashboard** in the [CID framework](https://github.com/aws-solutions-library-samples/cloud-intelligence-dashboards-framework) (`dashboards/devops-agent/`).
+The result is a queryable record of what the agent did, in which account and Agent Space, with which tools, what it found and what it proposed. It feeds the **OASIS - Ops Agent Spaces, Insights & Statistics** dashboard in the [CID framework](https://github.com/aws-solutions-library-samples/cloud-intelligence-dashboards-framework) (`dashboards/oasis/`).
 
 **Schedule:** Daily (`ScheduleFrequent`, configurable)
 **Collection scope:** All accounts in scope × regions in `RegionsInScope`
@@ -93,9 +93,9 @@ The tables hold content written by your users and by the agent, not only metrics
 | journal-records | `resolution_reason` | Why a hypothesis was ruled in or out | 400 chars |
 | tool-usage | `error_message` | Error text returned by a tool | 200 chars |
 
-Always stored, regardless of the setting: identifiers and metadata such as account, Agent Space, task and execution ids, statuses, timestamps, tool names, AWS service and operation, error classes, the IAM action named in an access-denied error, log group names, and the resource ARNs or names listed in findings (`related_resources`).
+Always stored, regardless of the setting: identifiers and metadata such as account, Agent Space, task and execution ids, statuses, timestamps, tool names, AWS service and operation, error classes, text lengths (`text_length`), the IAM action named in an access-denied error, log group names, and the resource ARNs or names listed in findings (`related_resources`).
 
-This is customer chat and incident content. It is readable by anyone with access to the data bucket, the Athena tables and the dashboard's datasets. Set `DevOpsAgentIncludeMessageText=no` in the main stack (`IncludeMessageText` in this module) to write the free-text columns above as null. Counts, statuses and classifications keep working; the dashboard's lists of questions, findings and mitigations, and the chat intent classification, then show no text. Changing the setting affects new collections only; remove existing files from `s3://{DestinationBucket}/devops-agent/` to drop text already stored.
+This is customer chat and incident content. It is readable by anyone with access to the data bucket, the Athena tables and the dashboard's datasets. Set `DevOpsAgentIncludeMessageText=no` in the main stack (`IncludeMessageText` in this module) to write the free-text columns above as null. Counts and statuses keep working: `text_length` is always stored, so user messages are still counted. Everything derived from the text does not: chat and task titles, chat intents and the gap and mitigation categories show as unclassified, and the dashboard's lists of questions, findings and mitigations show no text. Changing the setting affects new collections only; remove existing files from `s3://{DestinationBucket}/devops-agent/` to drop text already stored.
 
 ---
 
@@ -208,6 +208,7 @@ One row per journal record. Largest table.
 | `message_role` | string | `user` or `assistant` for message records |
 | `agent_name` | string | Agent name from `usage_metrics` |
 | `text_preview` | string | First 500 chars of the text content. Null when `IncludeMessageText=no` |
+| `text_length` | int | Characters of text in the record (0 for records without text, such as tool results). Stored even when `IncludeMessageText=no` |
 | `tool_use_count`, `tool_error_count` | int | Tool calls in this record and how many returned an error |
 | `title` | string | Title of a finding, symptom, gap, mitigation (the action) or summary; the skill or custom agent name for `skill_reference` / `custom_agent_reference`. Null when `IncludeMessageText=no`, except for references |
 | `text` | string | Body text (up to 2,000 chars): finding description, gap text, mitigation action + reasoning; the knowledge item id for references. Null when `IncludeMessageText=no`, except for references |
@@ -254,11 +255,13 @@ One row per account and region per run: monthly DevOps Agent hours by category, 
 
 A `_limit` of `-1` means the API returned no limit.
 
+`GetAccountUsage` returns the current month only and takes no date range, so metered hours exist only for months in which the module ran; earlier months cannot be backfilled. Tasks and journals come from list APIs, so the first run also collects older tasks.
+
 ---
 
 ## Athena Views
 
-Views are created by the CID framework dashboard (`cid-cmd deploy --dashboard-id devops-agent`), not by this module. They deduplicate the raw tables and add derived measures such as active minutes per task, investigation results and chat intents.
+Views are created by the CID framework dashboard (`cid-cmd deploy --dashboard-id oasis`), not by this module. They deduplicate the raw tables and add derived measures such as active minutes per task, investigation results and chat intents.
 
 ---
 
