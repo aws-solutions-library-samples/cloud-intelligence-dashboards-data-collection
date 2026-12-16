@@ -71,7 +71,7 @@ Parameters:
     Type: String
     Description: "Collects AWS Cost Explorer Cost Anomalies Recommendations"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeRightsizingModule:
     Type: String
     Description: "Collects AWS Cost Explorer Rightsizing Recommendations"
@@ -81,12 +81,12 @@ Parameters:
     Type: String
     Description: Collects TransitGateway from your accounts
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeHealthEventsModule:
     Type: String
     Description: Collects AWS Health Events from your accounts
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeLicenseManagerModule:
     Type: String
     Description: Collects Marketplace Licensing Information from your accounts
@@ -96,7 +96,7 @@ Parameters:
     Type: String
     Description: Collects Service Quotas Information from your accounts
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeIdentityCenterModule:
     Type: String
     Description: Collects AWS Identity Center data from your accounts
