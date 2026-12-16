@@ -1,7 +1,7 @@
 # Example settings for the from-scratch test (run-test-from-scratch.sh, test_from_scratch.py, cleanup.py, diagnose.sh).
 # Copy to test-harness.config.yaml in this folder and edit. The copy is read automatically; this example is not.
 # Without test-harness.config.yaml the test behaves as it always has: one account (the current credentials), CID-DC- names.
-# Do not commit your copy: it holds account ids and AWS profile names.
+# Do not commit your copy: it holds account ids and AWS profile names. The project gitignore will withhold it from commits.
 #
 # Pick the environment here; there are no command-line options for it.
 active_profile: dev
@@ -14,6 +14,8 @@ defaults:
   region: us-east-1                      # where the stacks go; omit to use the AWS CLI profile's region
   teardown_before: no                    # ask | yes | no: remove stacks left from an earlier run before deploying
   teardown_after: ask                    # ask | yes | no: remove the stacks after the tests (ask = y/N prompt)
+  workload_stack: cid-workloads-for-testing  # optional: test workload stack, checked by pr-test.sh, deployed by deploy-workload.sh
+  workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
 
 profiles:
   # Same as running without a config file, but with an explicit AWS profile: one account is both roles.

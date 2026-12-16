@@ -188,6 +188,8 @@ data-collection/test/clean-html.py
 !.kiro/steering/ai-specs-readme.md
 !.kiro/steering/implementation.md
 !.kiro/steering/project-standards.md
+!.kiro/steering/pr-review.md
+!.kiro/steering/pr-testing.md
 sqlite_mcp_server.db
 
 .ai/*
@@ -199,3 +201,4 @@ local-test
 .pylintrc
 localruntest.sh
 test/test-harness.config.yaml
+test/results/

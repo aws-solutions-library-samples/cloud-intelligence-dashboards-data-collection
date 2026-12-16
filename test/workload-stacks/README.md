@@ -7,7 +7,7 @@ and the dashboards have real data in a test account.
 | File | What it is |
 |---|---|
 | `cid-test-workload.yaml` | Parent stack: parameters, backup, budget, Resilience Hub, the manager Lambda and its schedules, the setup and teardown custom resources. Launch this one |
-| `network.yaml` | Nested stack, created when a module needs a VPC: VPC, two public subnets, internet gateway, security group, DB and cache subnet groups |
+| `network.yaml` | Nested stack, created when a module needs a VPC: VPC, two private subnets (no internet gateway), security group, DB and cache subnet groups, ECR and S3 endpoints when ECS is on |
 | `compute.yaml` | Nested stack, created when EC2, RDS, Aurora, ECS or the inventory Lambda is on: those resources and the schedules that start and stop them |
 | `ai-workload.yaml` | Nested stack, created only when Bedrock or Kiro is on: Bedrock usage generator, Bedrock log bucket and invocation logging, Kiro source bucket and synthetic reports |
 
@@ -74,8 +74,15 @@ Always created, whatever the preset:
 ### Network nested stack (`network.yaml`)
 
 Created when EC2, RDS, Aurora, ECS, ElastiCache, EKS or Transit Gateway is on. One VPC in `VpcCidr` with two
-public subnets, an internet gateway, no NAT gateway and a security group with no inbound rules. It adds the
-DB subnet group when RDS or Aurora is on, and the cache subnet group when ElastiCache is on. Its outputs (VPC,
+private subnets, no internet gateway, no NAT gateway and a security group with no inbound rules. Nothing in the
+VPC gets a public IP or a route to the internet, so VPC Block Public Access (ingress or bidirectional) has
+nothing to block. It adds the DB subnet group when RDS or Aurora is on, and the cache subnet group when
+ElastiCache is on. When ECS is on it also adds what Fargate needs to pull its image privately: an S3 gateway
+endpoint limited to the ECR layer bucket (free) and `ecr.api` and `ecr.dkr` interface endpoints in subnet A
+only (about 15 USD a month together), reachable only from the workload security group. The image itself comes
+through an ECR pull-through cache rule for `public.ecr.aws` (prefix `<ResourcePrefix>ecr-public`, in
+`compute.yaml`); the first pull creates repository `<ResourcePrefix>ecr-public/amazonlinux/amazonlinux`, which
+the teardown deletes. The EKS cluster the manager creates has a private API endpoint only. Its outputs (VPC,
 subnet and security group ids) go to the compute stack and to the manager Lambda, which creates the
 window-only resources (OpenSearch, ElastiCache, EKS, Transit Gateway attachment) in that VPC.
 
@@ -194,7 +201,8 @@ generator schedules are fixed in `ai-workload.yaml`.
 - **Create and delete what cannot be stopped.** OpenSearch, ElastiCache, EKS and Transit Gateway bill by
   the hour and cannot be paused, so the manager creates them at the start of the window and deletes them
   at the end.
-- **No NAT gateway.** Public subnets and an internet gateway only; the security group allows no inbound traffic.
+- **No NAT gateway, no internet gateway.** Private subnets only; the security group allows no inbound traffic.
+  The one always-on network cost is the two ECR interface endpoints (about 15 USD a month) when ECS is on.
 - **Short retention.** Backup recovery points are deleted after 7 days. The manager keeps one EBS
   snapshot, one AMI and the last two RDS snapshots. RDS and Aurora automated backups are kept for 1 day.
 - **Bounded Bedrock usage.** Nova Micro and Nova Lite, mostly short prompts (some schedules pad a share of

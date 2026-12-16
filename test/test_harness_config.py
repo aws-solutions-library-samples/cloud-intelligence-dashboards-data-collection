@@ -15,6 +15,8 @@ collection account and the management (payer) account(s). Every module is always
       teardown_before: no           # ask | yes | no: remove stacks left from an earlier run before deploying
       teardown_after: ask           # ask | yes | no: remove the stacks after the tests (ask = y/N prompt, as before)
                                     # any case; also y/n, true/false, on/off, 1/0; ask also a, prompt
+      workload_stack: cid-workloads-for-testing   # optional: test workload stack (test/workload-stacks) to check or deploy
+      workload_preset: all          # Preset parameter used when deploy-workload.sh creates that stack
     profiles:
       main-dev:
         data_collection: {aws_profile: cid-dev-finops, account_id: '111111111111'}
@@ -30,8 +32,6 @@ import sys
 import shlex
 from pathlib import Path
 
-import boto3
-
 CONFIG_FILE = Path(__file__).resolve().parent / 'test-harness.config.yaml'
 
 # Values used when there is no config file, or when the config does not set them.
@@ -42,6 +42,8 @@ DEFAULTS = {
     'region': None,
     'teardown_before': 'no',   # no: deploy over whatever exists, as before
     'teardown_after': 'ask',   # ask: the y/N prompt after the tests, as before
+    'workload_stack': None,    # None: no test workload stack is checked or deployed
+    'workload_preset': 'all',
 }
 # Accepted spellings, compared case-insensitively. YAML may also hand over a bool (yes/no/true/false/on/off) or 0/1.
 TEARDOWN_ALIASES = {
@@ -113,11 +115,15 @@ def teardown(when):
 if DATA_COLLECTION.get('aws_profile'):
     os.environ['AWS_PROFILE'] = DATA_COLLECTION['aws_profile']
 if SETTINGS['region']:
+    # The AWS CLI reads AWS_REGION before AWS_DEFAULT_REGION, so set both: a stray AWS_REGION in the shell
+    # would otherwise send CLI calls to another region than the boto3 calls.
     os.environ['AWS_DEFAULT_REGION'] = SETTINGS['region']
+    os.environ['AWS_REGION'] = SETTINGS['region']
 
 
 def session_for(entry):
     """boto3 session for a data_collection or management entry."""
+    import boto3  # only needed with a config file  # pylint: disable=import-outside-toplevel
     return boto3.session.Session(profile_name=entry.get('aws_profile'), region_name=SETTINGS['region'])
 
 
@@ -157,4 +163,8 @@ if __name__ == '__main__':
             lines.append(f'export AWS_PROFILE={q(DATA_COLLECTION["aws_profile"])}')
         if SETTINGS['region']:
             lines.append(f'export AWS_DEFAULT_REGION={q(SETTINGS["region"])}')
+            lines.append(f'export AWS_REGION={q(SETTINGS["region"])}')
+        if SETTINGS['workload_stack']:
+            lines.append(f'WORKLOAD_STACK={q(SETTINGS["workload_stack"])}')
+            lines.append(f'WORKLOAD_PRESET={q(SETTINGS["workload_preset"])}')
         print('\n'.join(lines))

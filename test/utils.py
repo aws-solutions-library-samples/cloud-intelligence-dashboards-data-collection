@@ -158,13 +158,34 @@ def watch_stacks(cloudformation, stack_names = None):
         time.sleep(5)
 
 
+def _bucket_policy(s3c, bucket):
+    '''The bucket policy as a dict; an empty policy only when the bucket has none (other errors are raised).'''
+    try:
+        return json.loads(s3c.get_bucket_policy(Bucket=bucket)['Policy'])
+    except s3c.exceptions.ClientError as exc:
+        if exc.response['Error']['Code'] != 'NoSuchBucketPolicy':
+            raise
+        return {'Version': '2012-10-17', 'Statement': []}
+
+
+def revoke_template_read(bucket):
+    '''Remove the statement grant_template_read added; delete the policy if nothing else is left.'''
+    s3c = boto3.client('s3')
+    policy = _bucket_policy(s3c, bucket)
+    kept = [s for s in policy['Statement'] if s.get('Sid') != 'CidTestManagementTemplateRead']
+    if len(kept) == len(policy['Statement']):
+        return
+    logger.info(f'removing the management template read grant from {bucket}')
+    if kept:
+        s3c.put_bucket_policy(Bucket=bucket, Policy=json.dumps(dict(policy, Statement=kept)))
+    else:
+        s3c.delete_bucket_policy(Bucket=bucket)
+
+
 def grant_template_read(bucket, account_ids):
     '''Let the management accounts read the uploaded templates (cfn/*). Only used with management accounts in the config.'''
     s3c = boto3.client('s3')
-    try:
-        policy = json.loads(s3c.get_bucket_policy(Bucket=bucket)['Policy'])
-    except s3c.exceptions.ClientError:
-        policy = {'Version': '2012-10-17', 'Statement': []}
+    policy = _bucket_policy(s3c, bucket)
     policy['Statement'] = [s for s in policy['Statement'] if s.get('Sid') != 'CidTestManagementTemplateRead']
     policy['Statement'].append({
         'Sid': 'CidTestManagementTemplateRead',
@@ -530,6 +551,11 @@ def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=T
         except read_cloudformation.exceptions.ClientError as exc:
             logger.error(f"{management['account_id']} {exc}")
         watch_stacks(read_cloudformation, [f'{PREFIX}OptimizationDataReadPermissionsStack'])
+    if cfg.MANAGEMENT and os.environ.get('bucket'):
+        try:
+            revoke_template_read(os.environ['bucket'])
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(f'template read grant not removed from {os.environ["bucket"]}: {exc}')
     try:
         logger.info('Deleting all athena tables in optimization_data')
         tables = athena.list_table_metadata(CatalogName='AwsDataCatalog', DatabaseName='optimization_data')['TableMetadataList']

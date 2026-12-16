@@ -83,6 +83,20 @@ To tear down all stacks and clean up without running tests:
 ./test/run-test-from-scratch.sh --teardown
 ```
 
+### Separate accounts, test workload and pull requests
+
+By default the test uses one account for everything. To test with a separate data collection account and
+one or more management (payer) accounts, copy `test/test-harness-example.config.yaml` to
+`test/test-harness.config.yaml` (gitignored) and set the AWS profiles, region and prefixes. Without that
+file the test behaves as described above.
+
+- `test/workload-stacks/deploy-workload.sh` deploys a small test workload (EC2, RDS, ECS, Bedrock and Kiro
+  usage, and more) so the modules have something to collect. See [test/workload-stacks/README.md](../test/workload-stacks/README.md).
+- `test/pr-test.sh <branch>` or `test/pr-test.sh pr/<number>` runs the test against one branch or pull
+  request in a temporary git worktree and writes a summary to `test/results/`.
+- Steps, how to read a failure, and the safety rules: [.ai/specs/pr-testing/pr-testing.md](../.ai/specs/pr-testing/pr-testing.md).
+  How to review a change against the project steering: [.ai/specs/pr-review/pr-review.md](../.ai/specs/pr-review/pr-review.md).
+
 ### Kiro User Activity module
 
 The Kiro User Activity module is pull-based: its collector Lambda reads CSV reports from a source bucket instead of a Step Function. The test seeds a synthetic report for the current day and invokes the Lambda during setup. The source bucket defaults to `cid-dc-kiro-activity-<account_id>`; override it with the `KIRO_SOURCE_BUCKETS` environment variable (comma-separated) if your reports live elsewhere:

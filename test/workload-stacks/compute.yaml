@@ -61,6 +61,7 @@ Outputs:
   AuroraClusterId: {Condition: ModAurora, Value: !Ref AuroraCluster}
   EcsClusterName: {Condition: ModEcs, Value: !Ref EcsCluster}
   EcsServiceName: {Condition: ModEcs, Value: !GetAtt EcsService.Name}
+  EcrCachePrefix: {Condition: ModEcs, Value: !Sub '${ResourcePrefix}ecr-public'}
 
 Resources:
   # ---------------------------------------------------------------- inventory: EC2, EBS, ENI
@@ -106,6 +107,13 @@ Resources:
     Type: AWS::RDS::DBInstance
     Condition: ModRds
     DeletionPolicy: Delete
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: F24
+            reason: "Test database with no data; the password is generated and kept in Secrets Manager (ManageMasterUserPassword)"
+          - id: F80
+            reason: "Throwaway test database; the stack must delete it cleanly"
     UpdateReplacePolicy: Delete
     Properties:
       Engine: mysql
@@ -179,15 +187,18 @@ Resources:
       NetworkMode: awsvpc
       RequiresCompatibilities: [FARGATE]
       RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
       ContainerDefinitions:
         - Name: sleeper
-          Image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          # public.ecr.aws/amazonlinux/amazonlinux:2023 through the pull-through cache (no internet in the VPC).
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${ResourcePrefix}ecr-public/amazonlinux/amazonlinux:2023'
           Essential: true
           Command: [sleep, infinity]
 
   EcsService:
     Type: AWS::ECS::Service
     Condition: ModEcs
+    DependsOn: EcrPullThroughCache
     Properties:
       ServiceName: !Sub '${ResourcePrefix}service'
       Cluster: !Ref EcsCluster
@@ -198,7 +209,7 @@ Resources:
       PropagateTags: SERVICE
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
+          AssignPublicIp: DISABLED
           Subnets: [!Ref SubnetAId, !Ref SubnetBId]
           SecurityGroups: [!Ref SecurityGroupId]
       Tags:
@@ -207,6 +218,33 @@ Resources:
         - {Key: env, Value: !Ref InfraEnv}
         - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
         - {Key: Project, Value: cid-test}
+
+  # The VPC has no internet route, so the task image comes through an ECR pull-through cache of
+  # public.ecr.aws. The first pull creates repository ${ResourcePrefix}ecr-public/amazonlinux/amazonlinux;
+  # the parent's teardown deletes it (deleting this rule does not).
+  EcrPullThroughCache:
+    Type: AWS::ECR::PullThroughCacheRule
+    Condition: ModEcs
+    Properties:
+      EcrRepositoryPrefix: !Sub '${ResourcePrefix}ecr-public'
+      UpstreamRegistryUrl: public.ecr.aws
+
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: ModEcs
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
+      Policies:
+        - PolicyName: pull-through-cache
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ResourcePrefix}ecr-public/*'
 
   # ---------------------------------------------------------------- inventory: Lambda (also billed when invoked)
   TestFunction:

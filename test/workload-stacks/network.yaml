@@ -1,8 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  CID test workload, network part (nested stack of cid-test-workload.yaml). One VPC with two public subnets,
-  an internet gateway (no NAT gateway) and a security group with no inbound rules, plus the DB and cache
-  subnet groups when the parent needs them. Created only when a module that needs a VPC is on.
+  CID test workload, network part (nested stack of cid-test-workload.yaml). One VPC with two private subnets,
+  no internet gateway and no NAT gateway, a security group with no inbound rules, the DB and cache subnet
+  groups when the parent needs them, and (ECS only) the S3 gateway and ECR interface endpoints Fargate needs
+  to pull its image. Nothing in this VPC has a public IP or a route to the internet (VPC Block Public Access
+  safe). Created only when a module that needs a VPC is on.
   DRAFT: not deployed end to end.
 
 Parameters:
@@ -13,10 +15,16 @@ Parameters:
   VpcCidr: {Type: String, Default: 10.250.0.0/24}
   CreateDbSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: RDS or Aurora is on}
   CreateCacheSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: ElastiCache is on}
+  CreateEcrEndpoints:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: ECS is on. Adds the S3 gateway endpoint (free) and the ecr.api and ecr.dkr interface endpoints (about 15 USD a month, one AZ).
 
 Conditions:
   MakeDbSubnetGroup: !Equals [!Ref CreateDbSubnetGroup, 'true']
   MakeCacheSubnetGroup: !Equals [!Ref CreateCacheSubnetGroup, 'true']
+  MakeEcrEndpoints: !Equals [!Ref CreateEcrEndpoints, 'true']
 
 Outputs:
   VpcId: {Value: !Ref Vpc}
@@ -38,22 +46,13 @@ Resources:
       EnableDnsHostnames: true
       Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}vpc'}]
 
-  Igw:
-    Type: AWS::EC2::InternetGateway
-    Properties:
-      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}igw'}]
-
-  IgwAttachment:
-    Type: AWS::EC2::VPCGatewayAttachment
-    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
-
   SubnetA:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref Vpc
       AvailabilityZone: !Select [0, !GetAZs '']
       CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 2, 7]]
-      MapPublicIpOnLaunch: true
+      MapPublicIpOnLaunch: false
       Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-a'}]
 
   SubnetB:
@@ -62,17 +61,13 @@ Resources:
       VpcId: !Ref Vpc
       AvailabilityZone: !Select [1, !GetAZs '']
       CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 2, 7]]
-      MapPublicIpOnLaunch: true
+      MapPublicIpOnLaunch: false
       Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}subnet-b'}]
 
+  # Local routes only (plus the S3 gateway endpoint route when ECS is on). No internet route.
   RouteTable:
     Type: AWS::EC2::RouteTable
     Properties: {VpcId: !Ref Vpc}
-
-  DefaultRoute:
-    Type: AWS::EC2::Route
-    DependsOn: IgwAttachment
-    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
 
   RouteAssocA:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -82,12 +77,69 @@ Resources:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
 
-  # No ingress. Egress is allowed so Fargate can pull its image.
+  # No ingress. HTTPS egress so Fargate can reach the ECR and S3 endpoints; there is no internet route,
+  # so 0.0.0.0/0 here only reaches in-VPC endpoints (the S3 gateway endpoint uses public S3 addresses).
   WorkloadSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: CID test workload, no inbound
       VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to VPC endpoints (no internet route)}
+
+  # ---------------------------------------------------------------- ecs-chargeback: private image pull
+  # Fargate in a private subnet pulls from ECR (pull-through cache of public.ecr.aws, in compute.yaml):
+  # ecr.api for the auth token, ecr.dkr for the manifest, S3 for the layers.
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: MakeEcrEndpoints
+    Properties:
+      GroupDescription: CID test ECR endpoints, HTTPS from the workload security group only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref WorkloadSg, Description: HTTPS from the workload}
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32, Description: No outbound}
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: MakeEcrEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref RouteTable]
+      # Only the bucket ECR serves image layers from.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::prod-${AWS::Region}-starport-layer-bucket/*'
+
+  # One AZ to halve the cost; the endpoint is reachable from both subnets.
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: MakeEcrEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref SubnetA]
+      SecurityGroupIds: [!Ref EndpointSg]
+
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: MakeEcrEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref SubnetA]
+      SecurityGroupIds: [!Ref EndpointSg]
 
   # ---------------------------------------------------------------- inventory + rds-usage: RDS
   DbSubnetGroup:

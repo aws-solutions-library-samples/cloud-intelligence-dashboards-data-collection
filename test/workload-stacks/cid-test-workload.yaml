@@ -354,6 +354,7 @@ Resources:
                   - eks:TagResource
                   - ecs:UpdateService
                   - ecs:DescribeServices
+                  - ecr:DescribeRepositories
                   - backup:ListRecoveryPointsByBackupVault
                   - backup:DeleteRecoveryPoint
                   - resiliencehub:DescribeApp
@@ -367,6 +368,9 @@ Resources:
               - Effect: Allow
                 Action: iam:PassRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}eks-cluster'
+              - Effect: Allow
+                Action: ecr:DeleteRepository
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ResourcePrefix}ecr-public/*'
 
   ManagerLogGroup:
     Type: AWS::Logs::LogGroup
@@ -401,6 +405,7 @@ Resources:
           CLUSTER_ID: !If [ModAurora, !GetAtt ComputeStack.Outputs.AuroraClusterId, '']
           ECS_CLUSTER: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsClusterName, '']
           ECS_SERVICE: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsServiceName, '']
+          ECR_CACHE_PREFIX: !If [ModEcs, !Sub '${ResourcePrefix}ecr-public', '']
           BACKUP_VAULT: !If [ModBackup, !Ref BackupVault, '']
           CACHE_SUBNET_GROUP: !If [ModElastiCache, !GetAtt NetworkStack.Outputs.CacheSubnetGroupName, '']
           EKS_ROLE_ARN: !If [ModEks, !GetAtt EksRole.Arn, '']
@@ -518,7 +523,7 @@ Resources:
                      AccessPolicies=json.dumps(policy), TagList=tags())
               if on('ENABLE_EKS') and eks_status() is None:
                   do('eks create', eks.create_cluster, name=E['EKS_NAME'], roleArn=E['EKS_ROLE_ARN'],
-                     resourcesVpcConfig={'subnetIds': SUBNETS, 'endpointPublicAccess': True, 'endpointPrivateAccess': False},
+                     resourcesVpcConfig={'subnetIds': SUBNETS, 'endpointPublicAccess': False, 'endpointPrivateAccess': True},
                      tags=dict(BASE))
               if on('ENABLE_TGW'):
                   t = tgws()
@@ -629,7 +634,19 @@ Resources:
           def down(event):
               delete_ephemeral()
 
+          def purge_ecr_cache():
+              # Repositories the ECS pull-through cache created; deleting the rule leaves them behind.
+              pre = E.get('ECR_CACHE_PREFIX')
+              if not pre:
+                  return
+              ecr = boto3.client('ecr')
+              for page in ecr.get_paginator('describe_repositories').paginate():
+                  for r in page['repositories']:
+                      if r['repositoryName'].startswith(pre + '/'):
+                          do('ecr repo delete', ecr.delete_repository, repositoryName=r['repositoryName'], force=True)
+
           def teardown(context):
+              purge_ecr_cache()
               while True:
                   delete_ephemeral()
                   left = blocking_leftovers()
@@ -752,7 +769,7 @@ Resources:
         RetryPolicy: {MaximumRetryAttempts: 0}
 
   # ================================================================ network (nested stack)
-  # VPC, subnets, internet gateway, security group, DB and cache subnet groups: network.yaml.
+  # VPC, private subnets (no internet gateway), security group, DB and cache subnet groups, ECR endpoints: network.yaml.
   NetworkStack:
     Type: AWS::CloudFormation::Stack
     Condition: NeedVpc
@@ -763,6 +780,7 @@ Resources:
         VpcCidr: !Ref VpcCidr
         CreateDbSubnetGroup: !If [NeedDbSubnetGroup, 'true', 'false']
         CreateCacheSubnetGroup: !If [ModElastiCache, 'true', 'false']
+        CreateEcrEndpoints: !If [ModEcs, 'true', 'false']
 
   # ================================================================ compute (nested stack)
   # EC2, EBS, RDS, Aurora, ECS, the inventory Lambda and their start/stop schedules: compute.yaml.

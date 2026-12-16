@@ -23,7 +23,8 @@ checkov_skip=CKV_AWS_18,CKV_AWS_117,CKV_AWS_116,CKV_AWS_173,CKV_AWS_195,CKV_SECR
 
 export exclude_files=("module-inventory.yaml" "module-pricing.yaml" "module-backup.yaml" "module-kiro-user-activity.yaml" "module-bedrock.yaml") # For::Each breaks lint :'(
 
-yaml_files=$(find "$folder" -type f -name "*.yaml" -exec ls -1t "{}" +;) # ordered by date
+# only CloudFormation templates: other YAML (for example test/*.config.yaml) is not linted
+yaml_files=$(find "$folder" -type f -name "*.yaml" -not -path '*/.venv/*' -exec grep -l '^AWSTemplateFormatVersion' {} + | xargs ls -1t) # ordered by date
 
 for file in $yaml_files; do
     echo "Linting $(basename $file)"
