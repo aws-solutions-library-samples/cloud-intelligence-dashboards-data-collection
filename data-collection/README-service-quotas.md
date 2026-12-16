@@ -113,21 +113,25 @@ The `payer_id`, `account_id`, and `region` path segments become **Athena partiti
 
 ### Upgrading from v3.14.7 or earlier
 
-Up to v3.14.7 the module's crawler created the Glue tables `service_quotas_data` and `service_quotas_history`.
-From v3.14.8 the module declares both tables itself (`AWS::Glue::Table`). If the old tables still exist, the
-Data Collection stack update fails with `Table already exists` and rolls back the whole stack (other modules show
-`Resource update cancelled`).
+If the Data Collection stack is on v3.14.7 or earlier and has the Service Quotas module enabled, delete the two
+Service Quotas Glue tables before updating. Otherwise the update fails with `Table already exists` and rolls back.
+The data in S3 is not affected. Stacks on v3.14.8 or later skip this.
 
-Before updating a Data Collection stack that has the Service Quotas module enabled and is on v3.14.7 or earlier:
+Run in the Data Collection account and region. Replace `CID-DC-` if you use a different resource prefix and
+`optimization_data` if you use a different database.
 
-1. Check that no collection or crawler run is in progress.
-2. Delete the tables `service_quotas_data` and `service_quotas_history` from the Glue database (`optimization_data` by
-   default). The data files in S3 are not removed.
-3. Update the stack right away. If the crawler recreates a table before the update and the update fails again with the
-   same error, delete the table again and rerun the update.
-4. Run the collection. Queries on these tables fail between steps 2 and 4.
-
-Stacks already on v3.14.8 or later do not need this step.
+1. Check that the crawler is not running (expect `READY`):
+   ```bash
+   aws glue get-crawler --name CID-DC-service-quotas-Crawler --query Crawler.State --output text
+   ```
+2. Delete the two tables:
+   ```bash
+   aws glue delete-table --database-name optimization_data --name service_quotas_data
+   aws glue delete-table --database-name optimization_data --name service_quotas_history
+   ```
+3. Update the Data Collection stack right away. If it fails again with `Table already exists`, the crawler recreated a
+   table: repeat step 2 and update again.
+4. Run the collection, or wait for the next scheduled run.
 
 ### IAM Permissions Required in Member Accounts
 The following permissions must be granted in the cross-account role (`deploy-in-linked-account.yaml`):
