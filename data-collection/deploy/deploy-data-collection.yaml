@@ -230,7 +230,7 @@ Parameters:
     Type: String
     Description: Collects AWS Trusted Advisor recommendations data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeRightsizingModule:
     Type: String
     Description: "Collects AWS Cost Explorer Rightsizing Recommendations"
@@ -240,17 +240,17 @@ Parameters:
     Type: String
     Description: "Collects AWS Cost Explorer Cost Anomalies Recommendations"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeSupportCasesModule:
     Type: String
     Description: "Collects AWS Support Cases Data"
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeInventoryCollectorModule:
     Type: String
     Description: Collects data about AMIs, EBS volumes and snapshots
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeComputeOptimizerModule:
     Type: String
     Description: Collects AWS Compute Optimizer service recommendations
@@ -279,12 +279,12 @@ Parameters:
     Type: String
     Description: Collects AWS Organizations data such as account Id, account name, organization parent and specified tags
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeBudgetsModule:
     Type: String
     Description: Collects AWS Budgets
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeTransitGatewayModule:
     Type: String
     Description: Collects AWS TransitGateway data
@@ -294,22 +294,22 @@ Parameters:
     Type: String
     Description: Collects AWS Backup data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeAWSFeedsModule:
     Type: String
     Description: Collects AWS Feeds data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeISVFeedsModule:
     Type: String
     Description: Collects ISV Feeds data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeHealthEventsModule:
     Type: String
     Description: Collects AWS Health Events data
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeLicenseManagerModule:
     Type: String
     Description: Collects Marketplace Licenses and Grants
@@ -324,7 +324,7 @@ Parameters:
    Type: String
    Description: Collects AWS Service Quotas data
    AllowedValues: ['yes', 'no']
-   Default: 'no'
+   Default: 'yes'
   IncludeResilienceHubModule:
    Type: String
    Description: Collects AWS Resilience Hub data
@@ -366,12 +366,12 @@ Parameters:
     Type: String
     Description: Collects Reference data for other modules
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeRDSModule:
     Type: String
     Description: Collects RDS operational details (e.g. pending maintenance) from your accounts. Requires the Inventory and Reference modules (enforced at deploy time).
     AllowedValues: ['yes', 'no']
-    Default: 'no'
+    Default: 'yes'
   IncludeOpsAgentModule:
     Type: String
     Description: Collects AWS Ops Agent operational details (e.g. investigations, chats, journal records, tool calls) from your accounts. Stores truncated chat, finding and error text unless OpsAgentIncludeMessageText is no
