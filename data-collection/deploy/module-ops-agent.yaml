@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Retrieves AWS DevOps Agent operational data across the AWS organization
+Description: Retrieves AWS Ops Agent operational data across the AWS organization
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -36,7 +36,7 @@ Metadata:
           - Boto3LayerArn
     ParameterLabels:
       RegionsInScope:
-        default: 'AWS Regions to collect DevOps Agent data from'
+        default: 'AWS Regions to collect Ops Agent data from'
       Schedule:
         default: 'Collection schedule'
       TaskLookbackDays:
@@ -68,7 +68,7 @@ Parameters:
   CFDataName:
     Type: String
     Description: The name of what this cf is doing.
-    Default: devops-agent
+    Default: ops-agent
   GlueRoleARN:
     Type: String
     Description: Arn for the Glue Crawler role
@@ -106,7 +106,7 @@ Parameters:
     Default: ''
   RegionsInScope:
     Type: String
-    Description: "Comma-separated list of AWS regions where Agent Spaces exist (DevOps Agent is regional). Ex: us-east-1,us-west-2,eu-west-1"
+    Description: "Comma-separated list of AWS regions where Agent Spaces exist (Ops Agent is regional). Ex: us-east-1,us-west-2,eu-west-1"
     Default: us-east-1
   TaskLookbackDays:
     Type: Number
@@ -116,13 +116,13 @@ Parameters:
     MaxValue: 90
   JournalLookbackDays:
     Type: Number
-    Description: Fetch journal records for executions that are still running or were updated within this many days. Must be at least the collection interval.
-    Default: 3
-    MinValue: 1
+    Description: Fetch journal records for executions that are still running or were updated within this many days. 0 uses TaskLookbackDays, so every collected task has its journal. A lower value saves API calls, but tasks that finished before this window when the module is first deployed, or while collection was paused, are collected without their journal. If set, it must be at least the collection interval.
+    Default: 0
+    MinValue: 0
     MaxValue: 90
   IncludeMessageText:
     Type: String
-    Description: "Store free text from the agent's journal: user and agent message previews (500 chars), task, chat and finding titles, finding and mitigation text (2,000 chars) and tool error messages (200 chars). This is customer chat and incident content. Set to 'no' to write these columns as null; counts, statuses, tool names, error classes and resource ARNs are still collected."
+    Description: "Store free text from the agent's journal: user and agent message previews (500 chars), task, chat and finding titles, finding and mitigation text (2,000 chars) and tool error messages (200 chars). This is customer chat and incident content. Set to 'no' to write these columns as null; counts, text lengths, statuses, tool names, error classes and resource ARNs are still collected."
     AllowedValues: ['yes', 'no']
     Default: 'yes'
 
@@ -199,16 +199,16 @@ Resources:
         - !Ref AWS::NoValue
       Code:
         ZipFile: |
-          """ CID Data Collection - AWS DevOps Agent module Lambda.
+          """ CID Data Collection - AWS Ops Agent module Lambda.
 
-          Collects, per linked account and region, from the DevOps Agent API only:
+          Collects, per linked account and region, from the Ops Agent API only:
             tasks            one row per backlog task (investigation, evaluation, system learning, custom, ...)
                              joined with its primary execution, plus one row per chat discovered in task journals
             journal-records  one row per journal record of recently active executions, with the fields the
                              dashboard needs promoted to columns (the full record content is not kept; truncated
                              message, finding and title text is, see INCLUDE_MESSAGE_TEXT)
             tool-usage       one row per tool invocation found in journal messages, with the matching result
-            account-usage    one row per account and region: monthly DevOps Agent hours by category
+            account-usage    one row per account and region: monthly Ops Agent hours by category
 
           Chats: the API lists chats for the calling identity only, so an account-wide collector cannot
           enumerate them. The agent's own System Learning tasks call `list_power_chat_sessions`, whose
@@ -216,7 +216,8 @@ Resources:
           ListJournalRecords and stored as task_type CHAT. Coverage is best effort.
 
           Free text (message previews, finding and task titles, finding text, tool error messages) is stored truncated
-          unless INCLUDE_MESSAGE_TEXT is "no", in which case those columns are written as null.
+          unless INCLUDE_MESSAGE_TEXT is "no", in which case those columns are written as null. journal-records keeps
+          text_length (characters of text in the record) either way, so message counts don't depend on the text.
 
           Invoked by the CID main state machine with {"account": "<json>", "params": ...}.
           """
@@ -237,7 +238,7 @@ Resources:
           ROLE_NAME = os.environ["ROLENAME"]
           REGIONS = [r.strip() for r in os.environ.get("REGIONS", "us-east-1").split(",") if r.strip()]
           TASK_LOOKBACK_DAYS = int(os.environ.get("TASK_LOOKBACK_DAYS", "14"))
-          JOURNAL_LOOKBACK_DAYS = int(os.environ.get("JOURNAL_LOOKBACK_DAYS", "3"))
+          JOURNAL_LOOKBACK_DAYS = int(os.environ.get("JOURNAL_LOOKBACK_DAYS", "0")) or TASK_LOOKBACK_DAYS  # 0 = same window as tasks
           INCLUDE_MESSAGE_TEXT = os.environ.get("INCLUDE_MESSAGE_TEXT", "yes").lower() == "yes"
           MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "8"))
           TIME_RESERVE_MS = int(os.environ.get("TIME_RESERVE_MS", "90000"))  # stop collecting when less remains
@@ -352,7 +353,7 @@ Resources:
                       collect_region(client, region, ctx, files, counts)
                       counts["regions_collected"] += 1
                   except RegionSkipped as skip:
-                      # Not an error: accounts or regions without DevOps Agent must not fail the account map (and skip the crawler).
+                      # Not an error: accounts or regions without Ops Agent must not fail the account map (and skip the crawler).
                       logger.warning(f"[{account_id}/{region}] skipped, {skip}")
                       counts[skip.reason] += 1
                   except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -368,9 +369,9 @@ Resources:
                           errors.append(f"{region}: upload of {ds} failed")
               logger.info(f"[{account_id}] done: {dict(counts)}")
               # Raise only for data loss (upload failed) or when unexpected errors left nothing collected, so the state machine
-              # records an error for this account. Accounts and regions without DevOps Agent are skipped, not failed.
+              # records an error for this account. Accounts and regions without Ops Agent are skipped, not failed.
               if counts["upload_errors"] or (counts["region_errors"] and not counts["regions_collected"]):
-                  raise RuntimeError(f"[{account_id}] DevOps Agent collection failed: {'; '.join(errors)[:900]}")
+                  raise RuntimeError(f"[{account_id}] Ops Agent collection failed: {'; '.join(errors)[:900]}")
               return {"statusCode": 200, "body": {**dict(counts), "errors": errors}}
 
 
@@ -384,11 +385,11 @@ Resources:
               try:
                   spaces = paginate(client, "list_agent_spaces", "agentSpaces", maxResults=100)
               except EndpointConnectionError as exc:
-                  raise RegionSkipped("regions_unsupported", "no DevOps Agent endpoint in this region") from exc
+                  raise RegionSkipped("regions_unsupported", "no Ops Agent endpoint in this region") from exc
               except ClientError as exc:
                   if error_code(exc) not in ACCESS_DENIED_CODES:
                       raise
-                  raise RegionSkipped("regions_not_enabled", "no aidevops permission (IncludeDevOpsAgentModule=no in this account?)") from exc
+                  raise RegionSkipped("regions_not_enabled", "no aidevops permission (IncludeOpsAgentModule=no in this account?)") from exc
               logger.info(f"[{base['account_id']}/{region}] {len(spaces)} agent space(s)")
               counts["agent_spaces"] += len(spaces)
               collect_account_usage(client, base, files, counts, has_spaces=bool(spaces))
@@ -401,7 +402,7 @@ Resources:
 
           def collect_account_usage(client, base, files, counts, has_spaces=True):
               """ Monthly usage hours; account + region scoped. Written for regions with Agent Spaces or non-zero hours, so the
-              many regions in RegionsInScope without DevOps Agent don't add rows of zeros. """
+              many regions in RegionsInScope without Ops Agent don't add rows of zeros. """
               tag = f"[{base['account_id']}/{base['region']}]"
               try:
                   usage = client.get_account_usage()
@@ -588,7 +589,9 @@ Resources:
 
           def needs_journal(task, primary, cutoff):
               """ Fetch the journal for executions that are still running or changed recently.
-              Finished executions older than the journal lookback were already captured by a previous run.
+              By default the journal lookback equals the task lookback, so every collected task has its journal, also on
+              the first run. With a shorter journal lookback, finished executions older than it are skipped on the
+              assumption that a previous run captured them.
               """
               status = (task.get("status") or "").upper()
               exec_status = ((primary or {}).get("executionStatus") or "").upper()
@@ -648,7 +651,7 @@ Resources:
                       "record_type": record.get("recordType") or "",
                       "created_at": iso(record.get("createdAt")),
                       "user_type": user_ref.get("userType"),
-                      "message_role": None, "agent_name": None, "text_preview": None,
+                      "message_role": None, "agent_name": None, "text_preview": None, "text_length": 0,
                       "tool_use_count": 0, "tool_error_count": 0,
                       "title": None, "text": None, "finding_type": None, "resolution": None, "resolution_reason": None,
                       "related_resources": [], "supporting_observations": None, "plan_steps": None,
@@ -659,7 +662,7 @@ Resources:
                           promote_message(row, message, tool_results, result, space_ctx["agent_space_id"], run)
                       elif row["record_type"] == "usage_metrics":
                           row["agent_name"] = (content.get("metadata") or {}).get("agent_name")
-                          row["text_preview"] = (content.get("message") or "")[:TEXT_PREVIEW_LEN] or None
+                          set_preview(row, content.get("message") or "")
                       elif row["record_type"] in FINDING_RECORD_TYPES:
                           promote_finding(row, content)
                       elif row["record_type"] in ("skill_reference", "custom_agent_reference"):
@@ -667,11 +670,18 @@ Resources:
                           row["text"] = first_str(content, ("knowledge_item_id",))
                       else:
                           row["title"] = first_str(content, ("title", "name"))
-                          row["text_preview"] = summary_text(content)[:TEXT_PREVIEW_LEN] or None
+                          set_preview(row, summary_text(content))
                   elif isinstance(content, str):
-                      row["text_preview"] = content[:TEXT_PREVIEW_LEN] or None
+                      set_preview(row, content)
                   result["journal_rows"].append(row)
               link_logs_query_stats(result["tool_rows"], run["execution_id"])
+
+
+          def set_preview(row, text):
+              """ text_preview keeps the first TEXT_PREVIEW_LEN characters; text_length is the full length and is kept when
+              INCLUDE_MESSAGE_TEXT is "no", so views can still tell a user message from a tool result and count messages. """
+              row["text_preview"] = text[:TEXT_PREVIEW_LEN] or None
+              row["text_length"] = len(text)
 
 
           def link_logs_query_stats(tool_rows, execution_id):
@@ -716,7 +726,7 @@ Resources:
               role = message.get("role")
               texts, tool_uses = extract_blocks(message.get("content"))
               row["message_role"] = role
-              row["text_preview"] = "\n".join(texts)[:TEXT_PREVIEW_LEN] or None
+              set_preview(row, "\n".join(texts))
               errors = 0
               for use in tool_uses:
                   status, text = tool_results.get(use.get("id"), (None, ""))
@@ -857,7 +867,7 @@ Resources:
                   row["plan_steps"] = len(plan) if isinstance(plan, list) else None
               else:
                   row["text"] = (first_str(content, ("description", "text", "summary", "evaluation_summary", "investigation_summary", "message")) or "")[:TEXT_LEN] or None
-              row["text_preview"] = (row["text"] or row["title"] or "")[:TEXT_PREVIEW_LEN] or None
+              set_preview(row, row["text"] or row["title"] or "")
               row["finding_type"] = {"root_cause": "Root cause", "cause": "Cause", "hypothesis": "Hypothesis"}.get(content.get("finding_type"), content.get("finding_type"))
               row["resolution"] = {"ruled_in_as_cause": "Ruled in", "ruled_out": "Ruled out"}.get(content.get("resolution"), "Open" if content.get("finding_type") else None)
               row["resolution_reason"] = (content.get("resolution_reason") or "")[:400] or None
@@ -918,7 +928,7 @@ Resources:
 
           def chat_changed_since(client, sid, eid, cutoff):
               """ Chats have no status or updatedAt to check before reading them. Peek at the newest journal record instead:
-              a chat whose last record is older than the journal lookback was already captured by a previous run. """
+              a chat whose last record is older than the journal lookback is outside the collection window. """
               try:
                   newest = client.list_journal_records(agentSpaceId=sid, executionId=eid, limit=1, order="DESC").get("records") or []
               except Exception:  # pylint: disable=broad-exception-caught
@@ -1182,7 +1192,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_tasks_data
+        Name: ops_agent_tasks_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1230,7 +1240,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_journal_records_data
+        Name: ops_agent_journal_records_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1259,6 +1269,7 @@ Resources:
             - { Name: message_role, Type: string }
             - { Name: agent_name, Type: string }
             - { Name: text_preview, Type: string }
+            - { Name: text_length, Type: int }
             - { Name: tool_use_count, Type: int }
             - { Name: tool_error_count, Type: int }
             - { Name: title, Type: string }
@@ -1280,7 +1291,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_tool_usage_data
+        Name: ops_agent_tool_usage_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json
@@ -1335,7 +1346,7 @@ Resources:
     Properties:
       ServiceToken: !Ref LambdaManageGlueTableARN
       TableInput:
-        Name: devops_agent_account_usage_data
+        Name: ops_agent_account_usage_data
         TableType: EXTERNAL_TABLE
         Parameters:
           classification: json

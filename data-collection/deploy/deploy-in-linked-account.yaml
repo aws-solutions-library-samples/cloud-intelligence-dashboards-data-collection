@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: CID Data Collection - Role for Linked Account v3.14.12
+Description: CID Data Collection - Role for Linked Account v3.14.13
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -23,7 +23,7 @@ Metadata:
         - IncludeServiceQuotasModule
         - IncludeResilienceHubModule
         - IncludeMarketplaceModule
-        - IncludeDevOpsAgentModule
+        - IncludeOpsAgentModule
     ParameterLabels:
       DataCollectionAccountID:
         default: 'Data Collection Account ID'
@@ -53,8 +53,8 @@ Metadata:
         default: 'Include Resilience Hub Module'
       IncludeMarketplaceModule:
         default: 'Include Marketplace Agreements Module'
-      IncludeDevOpsAgentModule:
-        default: 'Include DevOps Agent Data Collection Module'
+      IncludeOpsAgentModule:
+        default: 'Include Ops Agent Data Collection Module'
 
 Parameters:
   DataCollectionAccountID:
@@ -128,9 +128,9 @@ Parameters:
     Description: Collects Marketplace Agreement data from your accounts
     AllowedValues: ['yes', 'no']
     Default: 'no'
-  IncludeDevOpsAgentModule:
+  IncludeOpsAgentModule:
     Type: String
-    Description: Collects AWS DevOps Agent operational details (e.g. investigations, chats, journal records, tool calls) from your accounts. Stores truncated chat, finding and error text unless DevOpsAgentIncludeMessageText is no in the data collection stack
+    Description: Collects AWS Ops Agent operational details (e.g. investigations, chats, journal records, tool calls) from your accounts. Stores truncated chat, finding and error text unless OpsAgentIncludeMessageText is no in the data collection stack
     AllowedValues: ['yes', 'no']
     Default: 'no'
 
@@ -147,7 +147,7 @@ Conditions:
   IncludeServiceQuotasModulePolicy:      !Equals [!Ref IncludeServiceQuotasModule, "yes"]
   IncludeResilienceHubModulePolicy:      !Equals [!Ref IncludeResilienceHubModule, "yes"]
   IncludeMarketplaceModulePolicy:         !Equals [!Ref IncludeMarketplaceModule, "yes"]
-  IncludeDevOpsAgentModulePolicy:        !Equals [!Ref IncludeDevOpsAgentModule, "yes"]
+  IncludeOpsAgentModulePolicy:        !Equals [!Ref IncludeOpsAgentModule, "yes"]
 
 Outputs:
   LambdaRole:
@@ -181,7 +181,7 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}resilience-hub-LambdaRole"
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}marketplace-LambdaRole"
                   - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}rds-LambdaRole"
-                  - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}devops-agent-LambdaRole"
+                  - !Sub "arn:${AWS::Partition}:iam::${DataCollectionAccountID}:role/${ResourcePrefix}ops-agent-LambdaRole"
       Path: /
     Metadata:
       cfn_nag:
@@ -279,6 +279,12 @@ Resources:
               - "rds:DescribeDBClusterSnapshots"
             Resource:
               - !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:cluster-snapshot:*"          
+          # Amazon DocumentDB: the docdb API is authorized with rds: actions (shared backend). Duplicated from the RDS statement on purpose so the DocumentDB dependency stays explicit
+          - Sid: "DocumentDBInventory"
+            Effect: "Allow"
+            Action:
+              - "rds:DescribeDBInstances"
+            Resource: !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:db:*"
           - Effect: "Allow"
             Action:
               - "es:DescribeDomain"
@@ -400,12 +406,12 @@ Resources:
         rules_to_suppress:
           - id: W12
             reason: "DescribePendingMaintenanceActions does not support resource-level permissions"
-  # DevOps Agent Module policy - agent spaces, backlog tasks, executions, journal records, account usage (read-only)
-  DevOpsAgentModulePolicy:
+  # Ops Agent Module policy - agent spaces, backlog tasks, executions, journal records, account usage (read-only)
+  OpsAgentModulePolicy:
     Type: 'AWS::IAM::Policy'
-    Condition: IncludeDevOpsAgentModulePolicy
+    Condition: IncludeOpsAgentModulePolicy
     Properties:
-      PolicyName: DevOpsAgentModulePolicy
+      PolicyName: OpsAgentModulePolicy
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -423,7 +429,7 @@ Resources:
       cfn_nag:
         rules_to_suppress:
           - id: W12
-            reason: "DevOps Agent list and account-usage actions do not support resource-level permissions"
+            reason: "Ops Agent list and account-usage actions do not support resource-level permissions"
   # EUC Utilization policy
   EUCUtilizationPolicy:
     Type: 'AWS::IAM::Policy'

@@ -1,0 +1,52 @@
+# Optional settings for the from-scratch test (run-test-from-scratch.sh, test_from_scratch.py, cleanup.py, diagnose.sh).
+# Without this file the test behaves as it always has: one account (the current credentials), CID-DC- names.
+# Do not commit: it holds account ids and AWS profile names.
+#
+# Pick the environment here; there are no command-line options for it.
+active_profile: pr-new
+
+# Optional. Applies to every profile; a profile can override any of these.
+defaults:
+  prefix: CID-DC-                        # ResourcePrefix and stack names
+  bucket_prefix: cid-data-               # data bucket is <bucket_prefix><data collection account>
+  regions_in_scope: us-east-1,eu-west-1  # RegionsInScope
+  region: us-east-1                      # where the stacks go; omit to use the AWS CLI profile's region
+  teardown_before: no                    # ask | yes | no: remove stacks left from an earlier run before deploying
+  teardown_after: ask                    # ask | yes | no: remove the stacks after the tests (ask = y/N prompt)
+  workload_stack: cid-workloads-for-testing  # optional: test workload stack, checked by pr-test.sh, deployed by deploy-workload.sh
+  workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
+  rebaseline: no                         # Force a rebaseline against a baseline brach before deploying new code. Tests update process.
+  baseline: main                         # Branch that contains the current production code
+
+profiles:
+  main-dev:
+    description: Development. FinOps member account collects from two payers.
+    data_collection: {aws_profile: cid-dev-finops, account_id: '856965520927'}
+    management:
+      - {aws_profile: cid-dev-mgmt, account_id: '317256447485'}
+      - {aws_profile: cid-dev-mgmt-02, account_id: '283428086726'}
+
+  pr-new:
+    description: PR environment testing of a fresh install. This deletes any existing stack first.
+    data_collection: {aws_profile: cid-pr-finops, account_id: '237090007117'}
+    teardown_before: yes
+    management:
+      - {aws_profile: cid-pr-mgmt, account_id: '730839217996'}
+
+  pr-update:
+    description: PR environment testing of an update process.
+    data_collection: {aws_profile: cid-pr-finops, account_id: '237090007117'}
+    management:
+      - {aws_profile: cid-pr-mgmt, account_id: '730839217996'}
+
+  pr-update-full:
+    description: PR environment testing of an update process. This ensures the current main branch is deployed first.
+    data_collection: {aws_profile: cid-pr-finops, account_id: '237090007117'}
+    rebaseline: yes
+    management:
+      - {aws_profile: cid-pr-mgmt, account_id: '730839217996'}
+
+  # Same as running without this file, but with an explicit profile: one account is both roles.
+  single-account:
+    description: Old behaviour. Data collection and management in the account of the given profile.
+    data_collection: {aws_profile: cid-dev-finops}
