@@ -262,6 +262,12 @@ def test_aws_feeds_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."aws_feeds_whats_new" LIMIT 10;')
     assert len(data) > 0, 'aws_feeds_data is empty'
 
+
+def test_aws_feeds_blog_post_blogs(athena):
+    """The Blog Post collector reads every blog in BlogSlugs, not only the AWS News Blog."""
+    data = athena_query(athena=athena, sql_query='SELECT DISTINCT blog FROM "optimization_data"."aws_feeds_blog_post" WHERE blog IS NOT NULL;')
+    assert len(data) > 1, 'aws_feeds_blog_post has posts from one blog or none'
+
 def test_hashicorp_feeds_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."hashicorp_feeds_whats_new" LIMIT 10;')
     assert len(data) > 0, 'hashicorp_feeds_data is empty'
