@@ -77,7 +77,7 @@ Set `IncludeAWSFeedsModule` to `yes` in the Data Collection stack.
 
 ### Permissions
 
-The Lambda role can write to the data bucket, read the files under `aws-feeds/aws-feeds-blog-post/` (to merge them) and, when `DataBucketsKmsKeysArns` is set, use those keys (`kms:GenerateDataKey`, `kms:Decrypt`).
+The Lambda role can write to the data bucket, read and list the files under `aws-feeds/aws-feeds-blog-post/` (to merge them; without list permission S3 reports a file that doesn't exist yet as access denied) and, when `DataBucketsKmsKeysArns` is set, use those keys (`kms:GenerateDataKey`, `kms:Decrypt`).
 
 ### Upgrading
 

@@ -87,6 +87,15 @@ Resources:
                   - "s3:GetObject"
                 Resource:
                   - !Sub "${DestinationBucketARN}/aws-feeds/aws-feeds-blog-post/*"
+              - Effect: "Allow" # without ListBucket, S3 returns AccessDenied instead of NoSuchKey for a file not written yet
+                Action:
+                  - "s3:ListBucket"
+                Resource:
+                  - !Ref DestinationBucketARN
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - "aws-feeds/aws-feeds-blog-post/*"
         - !If
           - NeedDataBucketsKms
           - PolicyName: "KMS"
