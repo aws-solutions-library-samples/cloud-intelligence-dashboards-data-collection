@@ -228,7 +228,7 @@ Parameters:
     Default: ""
   IncludeTAModule:
     Type: String
-    Description: Collects AWS Trusted Advisor recommendations data
+    Description: "Collects AWS Trusted Advisor recommendations data (NOTE: requires AWS Business Support, AWS Enterprise Support, or AWS Unified Operations support plan)"
     AllowedValues: ['yes', 'no']
     Default: 'no'
   IncludeRightsizingModule:
@@ -307,7 +307,7 @@ Parameters:
     Default: 'no'
   IncludeHealthEventsModule:
     Type: String
-    Description: Collects AWS Health Events data
+    Description: "Collects AWS Health Events data (NOTE: requires AWS Business Support, AWS Enterprise Support, or AWS Unified Operations support plan and Organizational View for Health feature enabled)"
     AllowedValues: ['yes', 'no']
     Default: 'no'
   IncludeLicenseManagerModule:
@@ -317,7 +317,7 @@ Parameters:
     Default: 'no'
   IncludeQuickSightModule:
     Type: String
-    Description: Collects Amazon QuickSight users and groups details
+    Description: Collects Amazon Quick users and groups details
     AllowedValues: ['yes', 'no']
     Default: 'no'
   IncludeServiceQuotasModule:
@@ -409,6 +409,7 @@ Conditions:
   DeployIdentityCenterModule: !Equals [ !Ref IncludeIdentityCenterModule, "yes"]
   DeployBoto3Layer: !Or
     - !Condition DeployHealthEventsModule
+    - !Condition DeployIncludeReferenceModule
     - !Condition DeployOpsAgentModule
   DeployPricingModule: !Or
     - !Condition DeployInventoryCollectorModule
@@ -1760,6 +1761,7 @@ Resources:
             - RegionsInScopeIsEmpty
             - !Sub "${AWS::Region}"
             - !Join [ '', !Split [ ' ', !Ref RegionsInScope  ] ] # remove spaces
+        Boto3LayerArn: !Ref Boto3LayerVersion
 
   RDSModule:
     Type: AWS::CloudFormation::Stack

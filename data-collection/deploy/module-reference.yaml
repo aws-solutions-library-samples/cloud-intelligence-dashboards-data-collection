@@ -1,6 +1,6 @@
 #IAKOV's version
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Retrieves Reference data like RDS EOL in Data Collection Account only
+Description: Retrieves Reference data like RDS EOL and AWS service lifecycle in Data Collection Account only
 Parameters:
   DatabaseName:
     Type: String
@@ -49,9 +49,14 @@ Parameters:
     Type: String
     Description: "ARNs of KMS Keys for data buckets and/or Glue Catalog. Comma separated list, no spaces. Keep empty if data Buckets and Glue Catalog are not Encrypted with KMS. You can also set it to '*' to grant decrypt permission for all the keys."
     Default: ""
+  Boto3LayerArn:
+    Type: String
+    Description: "ARN of the Boto3 Lambda Layer"
+    Default: ""
 
 Conditions:
   NeedDataBucketsKms: !Not [ !Equals [ !Ref DataBucketsKmsKeysArns, "" ] ]
+  UseBoto3Layer: !Not [ !Equals [ !Ref Boto3LayerArn, "" ] ]
 
 Outputs:
   StepFunctionARN:
@@ -98,6 +103,7 @@ Resources:
                   - "ec2:DescribeInstanceTypes"
                   - "elasticache:DescribeCacheEngineVersions"
                   - "elasticache:DescribeReservedCacheNodesOfferings"
+                  - "health:DescribeServiceLifecycle"
                 Resource: "*" ## Policy is used for scanning of a wide range of resources
         - PolicyName: "S3Access"
           PolicyDocument:
@@ -115,6 +121,10 @@ Resources:
             reason: "Need explicit name to identify role actions"
           - id: W12
             reason: "Policy is used for scanning of a wide range of resources"
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3037 # cfn-lint's IAM action list predates health:DescribeServiceLifecycle
   LambdaFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -122,6 +132,11 @@ Resources:
       Description: !Sub "Lambda function to retrieve ${CFDataName}"
       Runtime: python3.13
       Architectures: [x86_64]
+      # The boto3 layer supplies a botocore recent enough for health:DescribeServiceLifecycle
+      Layers: !If
+        - UseBoto3Layer
+        - [!Ref Boto3LayerArn]
+        - !Ref AWS::NoValue
       Timeout: 900
       Role: !GetAtt LambdaRole.Arn
       Environment:
@@ -133,17 +148,22 @@ Resources:
       Code:
         ZipFile: |
           """
-          Lambda to collect RDS DB Major Versions
+          Lambda to collect reference data: RDS DB engine versions, EC2 instance types,
+          ElastiCache engine versions and offerings, and the AWS Health service lifecycle catalog
           Author: Soham Majumder
           """
           import os
           import json
           import logging
-          from datetime import datetime, timedelta
+          from datetime import datetime, timedelta, timezone
           import tempfile
           from json import JSONEncoder
           from contextlib import contextmanager
           from functools import partial
+
+          import boto3
+          from botocore.config import Config
+          from botocore.exceptions import ClientError
 
           bucket = os.environ["BUCKET_NAME"]
           prefix = os.environ["PREFIX"]
@@ -152,14 +172,6 @@ Resources:
           logger = logging.getLogger(__name__)
           logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'INFO').upper(), logging.INFO))
 
-          #ensure we get latest boto3
-          from pip._internal.cli.main import main, sys
-          logging.getLogger('pip').setLevel(logging.ERROR) # Silence pip's logger
-          main(['install', '-I', 'boto3', '--target', '/tmp/', '--no-cache-dir', '--disable-pip-version-check'])
-          sys.path.insert(0,'/tmp/')
-          import boto3 #pylint: disable=wrong-import-position          
-
-          from botocore.config import Config
           config = Config(
             retries = {
                 'max_attempts': 10,
@@ -214,50 +226,164 @@ Resources:
                       except OSError as e:
                           print(f"Warning: Could not delete temporary file {temp_file.name}: {e}")
 
-          def lambda_handler(event, context): #pylint: disable=W0613
-              """Starting Point for Lambda"""
-              # account_id = context.invoked_function_arn.split(":")[4]
-              # logger.debug("Collecting data for account: %s", account_id)
-              logger.debug("Boto3 version:", boto3.__version__)
-              
-              module_name_major_versions = 'rds_db_major_engine_versions'
-              module_name_engine_versions = 'rds_db_engine_versions'  
+          # The Health API is served from a single endpoint region per partition
+          HEALTH_REGIONS = {'aws': 'us-east-1', 'aws-cn': 'cn-northwest-1', 'aws-us-gov': 'us-gov-west-1'}
 
+          # Global collectors: called once, with the s3 uploader
+
+          def collect_rds_db_major_engine_versions(s3_uploader):
+              """Collect RDS major engine versions"""
               rds = boto3.client('rds', config=config)
-              engine_versions_paginator = rds.get_paginator('describe_db_engine_versions')
-              major_engine_versions_paginator = rds.get_paginator('describe_db_major_engine_versions')
-              
-              s3 = boto3.client('s3') # local s3
-              s3_uploader = partial(s3_json_file, s3, bucket)
-
               with s3_uploader(f'{prefix}/{prefix}_rds_db_major_engine_versions/rds_db_major_engine_versions.json') as write:
-                  for major_engine_version in major_engine_versions_paginator.paginate().search('DBMajorEngineVersions'):        
+                  for major_engine_version in rds.get_paginator('describe_db_major_engine_versions').paginate().search('DBMajorEngineVersions'):
                       logger.debug(major_engine_version)
                       write(major_engine_version)
 
+          def collect_rds_db_engine_versions(s3_uploader):
+              """Collect RDS engine versions"""
+              rds = boto3.client('rds', config=config)
               with s3_uploader(f'{prefix}/{prefix}_rds_db_engine_versions/rds_db_engine_versions.json') as write:
-                  for engine_version in engine_versions_paginator.paginate().search('DBEngineVersions'):        
+                  for engine_version in rds.get_paginator('describe_db_engine_versions').paginate().search('DBEngineVersions'):
                       logger.debug(engine_version)
                       write(engine_version)
 
+          # Explicit structure of the reference_service_lifecycle table: one row per lifecycle event,
+          # with the service fields repeated on each row. Each field is (column, API key, Hive type).
+          # Columns are all scalar so the table stays flat: adding an API field means appending a column
+          # here and in the ServiceLifecycleTable in module-reference.yaml (service_lifecycle_columns()
+          # renders the Glue column list to compare against).
+          SERVICE_LIFECYCLE_SERVICE_FIELDS = [
+              ('service',            'service',            'string'),
+              ('version',            'version',            'string'),
+              ('title',              'title',              'string'),
+              ('recommendedversion', 'recommendedVersion', 'string'),
+          ]
+          SERVICE_LIFECYCLE_EVENT_FIELDS = [
+              ('lifecycleeventtype', 'lifecycleEventType', 'string'),
+              ('effective_date',     'date',               'timestamp'), # "date" is reserved in Athena; the day the event takes effect
+              ('regions',            'regions',            'string'),    # comma-separated list
+              ('impactrisks',        'impactRisks',        'string'),    # comma-separated list
+              ('description',        'description',        'string'),
+          ]
+          SERVICE_LIFECYCLE_EVENTS_KEY = 'lifecycleEvents'
+
+          def service_lifecycle_columns():
+              """The Glue table columns for reference_service_lifecycle, as [{'Name':..., 'Type':...}]"""
+              fields = SERVICE_LIFECYCLE_SERVICE_FIELDS + SERVICE_LIFECYCLE_EVENT_FIELDS
+              return [{'Name': name, 'Type': field_type} for name, _, field_type in fields]
+
+          def conform_value(value, field_type):
+              """Coerce one API value to a scalar of the schema type; missing values become None"""
+              if value is None:
+                  return None
+              if field_type == 'timestamp':
+                  if isinstance(value, datetime):
+                      # JsonSerDe reads "YYYY-MM-DD HH:MM:SS" (written by json_converter); normalize to UTC first
+                      return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+                  return str(value)
+              if isinstance(value, (list, tuple)):
+                  return ','.join(str(v) for v in value)
+              return str(value)
+
+          def conform_record(record, fields, ignore=()):
+              """Map an API record onto fields: rename keys to columns, coerce types, drop keys not in fields"""
+              unknown = set(record) - {key for _, key, _ in fields} - set(ignore)
+              if unknown:
+                  logger.debug("Dropping fields not in schema: %s", sorted(unknown))
+              return {name: conform_value(record.get(key), field_type) for name, key, field_type in fields}
+
+          def flatten_service_lifecycle(item):
+              """Yield one table row per lifecycle event of a service (one row with empty event columns if it has none)"""
+              service = conform_record(item, SERVICE_LIFECYCLE_SERVICE_FIELDS, ignore=[SERVICE_LIFECYCLE_EVENTS_KEY])
+              for lifecycle_event in item.get(SERVICE_LIFECYCLE_EVENTS_KEY) or [{}]:
+                  yield {**service, **conform_record(lifecycle_event, SERVICE_LIFECYCLE_EVENT_FIELDS)}
+
+          def collect_service_lifecycle(s3_uploader):
+              """Collect the AWS Health service lifecycle catalog (end of support, end of life, recommended versions)"""
+              # Optional: do not fail the other reference collections if it is unavailable
+              try:
+                  partition = boto3.session.Session().get_partition_for_region(boto3.session.Session().region_name)
+                  health = boto3.client('health', region_name=HEALTH_REGIONS.get(partition, 'us-east-1'), config=config)
+                  # Read the whole catalog before opening the output file, so a failed call leaves the previous file in place
+                  rows = [
+                      row
+                      for item in health.get_paginator('describe_service_lifecycle').paginate().search('serviceLifecycles')
+                      for row in flatten_service_lifecycle(item)
+                  ]
+              except ClientError as exc:
+                  if exc.response.get('Error', {}).get('Code') == 'SubscriptionRequiredException':
+                      logger.error(
+                          "Service lifecycle collection skipped: this account does not have an AWS Business Support, "
+                          "AWS Enterprise Support, or AWS Unified Operations support plan. The AWS Health API "
+                          "(DescribeServiceLifecycle) requires one of these plans on the data collection account. "
+                          "The other reference data collections continue. "
+                          "To collect service lifecycle data, enable a qualifying support plan on this account."
+                      )
+                  else:
+                      logger.warning("Service lifecycle collection skipped: %s", exc)
+                  return
+              except Exception as exc: #pylint: disable=broad-exception-caught
+                  logger.warning("Service lifecycle collection skipped: %s", exc)
+                  return
+              with s3_uploader(f'{prefix}/{prefix}_service_lifecycle/service_lifecycle.json') as write:
+                  for row in rows:
+                      write(row)
+
+          # Regional collectors: called once per region in REGIONS, with the s3 uploader and the region
+
+          def collect_ec2_instance_types(s3_uploader, region):
+              """Collect EC2 instance types for a region"""
+              ec2 = boto3.client('ec2', region_name=region, config=config)
+              with s3_uploader(f'{prefix}/{prefix}_ec2_instance_types/{region}.json') as write:
+                  for rec in ec2.get_paginator('describe_instance_types').paginate().search('InstanceTypes'):
+                      rec['region'] = region
+                      write(rec)
+
+          def collect_elasticache_engine_versions(s3_uploader, region):
+              """Collect ElastiCache engine versions for a region"""
+              elasticache = boto3.client('elasticache', region_name=region, config=config)
+              with s3_uploader(f'{prefix}/{prefix}_elasticache_engine_versions/{region}.json') as write:
+                  for rec in elasticache.get_paginator('describe_cache_engine_versions').paginate().search('CacheEngineVersions'):
+                      rec['region'] = region
+                      write(rec)
+
+          def collect_elasticache_reserved_cache_nodes_offerings(s3_uploader, region):
+              """Collect ElastiCache reserved cache node offerings for a region"""
+              elasticache = boto3.client('elasticache', region_name=region, config=config)
+              with s3_uploader(f'{prefix}/{prefix}_elasticache_reserved_cache_nodes_offerings/{region}.json') as write:
+                  for rec in elasticache.get_paginator('describe_reserved_cache_nodes_offerings').paginate().search('ReservedCacheNodesOfferings'):
+                      rec['region'] = region
+                      write(rec)
+
+          # To add a reference dataset, write a collector above and append it to the matching list
+          GLOBAL_COLLECTORS = [
+              collect_rds_db_major_engine_versions,
+              collect_rds_db_engine_versions,
+              collect_service_lifecycle,
+          ]
+
+          REGIONAL_COLLECTORS = [
+              collect_ec2_instance_types,
+              collect_elasticache_engine_versions,
+              collect_elasticache_reserved_cache_nodes_offerings,
+          ]
+
+          def lambda_handler(event, context): #pylint: disable=W0613
+              """Starting Point for Lambda"""
+              logger.debug("Boto3 version: %s", boto3.__version__)
+
+              s3 = boto3.client('s3') # local s3
+              s3_uploader = partial(s3_json_file, s3, bucket)
+
+              for collector in GLOBAL_COLLECTORS:
+                  logger.info("Running %s", collector.__name__)
+                  collector(s3_uploader)
+
               # Pull region specific data
               for region in REGIONS:
-                  ec2 = boto3.client('ec2', region_name=region)
-                  with s3_uploader(f'{prefix}/{prefix}_ec2_instance_types/{region}.json') as write:
-                      for rec in ec2.get_paginator('describe_instance_types').paginate().search('InstanceTypes'):
-                          rec['region'] = region
-                          write(rec)
-
-                  elasticache = boto3.client('elasticache', region_name=region)
-                  with s3_uploader(f'{prefix}/{prefix}_elasticache_engine_versions/{region}.json') as write:
-                      for rec in elasticache.get_paginator('describe_cache_engine_versions').paginate().search('CacheEngineVersions'):
-                          rec['region'] = region
-                          write(rec)
-
-                  with s3_uploader(f'{prefix}/{prefix}_elasticache_reserved_cache_nodes_offerings/{region}.json') as write:
-                      for rec in elasticache.get_paginator('describe_reserved_cache_nodes_offerings').paginate().search('ReservedCacheNodesOfferings'):
-                          rec['region'] = region
-                          write(rec)
+                  for collector in REGIONAL_COLLECTORS:
+                      logger.info("Running %s for %s", collector.__name__, region)
+                      collector(s3_uploader, region)
 
 
       Handler: 'index.lambda_handler'
@@ -525,6 +651,43 @@ Resources:
             SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
         TableType: EXTERNAL_TABLE
 
+  # Unpartitioned and pre-created, so it is read directly; not a crawler target
+  ServiceLifecycleTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref DatabaseName
+      TableInput:
+        Name: !Sub "${CFDataName}_service_lifecycle"
+        Description: AWS service lifecycle catalog (end of support, end of life, recommended versions), one row per lifecycle event
+        StorageDescriptor:
+          # Must match SERVICE_LIFECYCLE_SERVICE_FIELDS + SERVICE_LIFECYCLE_EVENT_FIELDS in the Lambda code above
+          Columns:
+            - Name: service
+              Type: string
+            - Name: version
+              Type: string
+            - Name: title
+              Type: string
+            - Name: recommendedversion
+              Type: string
+            - Name: lifecycleeventtype
+              Type: string
+            - Name: effective_date
+              Type: timestamp
+            - Name: regions
+              Type: string
+            - Name: impactrisks
+              Type: string
+            - Name: description
+              Type: string
+          Location: !Sub "s3://${DestinationBucket}/${CFDataName}/${CFDataName}_service_lifecycle/"
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+        TableType: EXTERNAL_TABLE
+
   ReferenceDataCrawler:
     Type: AWS::Glue::Crawler
     Properties:
@@ -603,7 +766,7 @@ Resources:
       Name: !Sub "${CFDataName}_rds_db_major_engine_versions_view"
       QueryString: |
         CREATE OR REPLACE VIEW reference_rds_db_major_engine_versions_view AS
-        SELECT 
+        SELECT
           engine,
           majorengineversion,
           lifecycle.lifecyclesupportname,
@@ -620,7 +783,7 @@ Resources:
       Name: !Sub "${CFDataName}_rds_db_engine_versions_view"
       QueryString: |
         CREATE OR REPLACE VIEW reference_rds_db_engine_versions_view AS
-        SELECT 
+        SELECT
           engine,
           engineversion,
           dbparametergroupfamily,
@@ -654,7 +817,7 @@ Resources:
       Name: !Sub "${CFDataName}_ec2_instance_types_view"
       QueryString: |
         CREATE OR REPLACE VIEW reference_ec2_instance_types_view AS
-        SELECT 
+        SELECT
           instancetype,
           currentgeneration,
           freetierelgible,
@@ -695,7 +858,7 @@ Resources:
       Name: !Sub "${CFDataName}_elasticache_engine_versions_view"
       QueryString: |
         CREATE OR REPLACE VIEW reference_elasticache_engine_versions_view AS
-        SELECT 
+        SELECT
           engine,
           engineversion,
           cacheparametergroupfamily,
@@ -712,7 +875,7 @@ Resources:
       Name: !Sub "${CFDataName}_elasticache_reserved_offerings_view"
       QueryString: |
         CREATE OR REPLACE VIEW reference_elasticache_reserved_offerings_view AS
-        SELECT 
+        SELECT
           reservedcachenodesofferingid,
           cachenodetype,
           duration,
@@ -726,4 +889,3 @@ Resources:
         FROM elasticache_reserved_cache_nodes_offerings
         CROSS JOIN UNNEST(recurringcharges) AS t(charge)
 
-  
