@@ -627,6 +627,13 @@ the section with detail):
       **and** the management-account nested stack).
 - [ ] **Tests** — the module is enabled in the from-scratch suite with a table
       assertion that can fail (§6, §6.5).
+- [ ] **New object in an existing module** (for example an inventory
+      `AwsObjects` entry) — added to the parameter default, the table mapping
+      (serde `paths` match the API field names), the linked-account policy, the
+      collection trigger list and table assertion in `test/`, the test-account
+      assets in `CONTRIBUTING.md`, and the module row in the README. The README
+      row also says what isn't collected (variants served by a different API).
+      The PR title names only what is actually collected.
 - [ ] **Template version** — the new `TemplateURL` uses the version in
       `version.json` (re-check after every merge from `main`); `version.json`
       itself is not bumped (§1.9).
