@@ -1185,7 +1185,7 @@ Resources:
       Description: "CID data collection common classes (data-collection/deploy/source/common)"
       Content:
         S3Bucket: !If [ProdCFNTemplateUsed, !FindInMap [RegionMap, !Ref "AWS::Region", CodeBucket], !Ref CFNSourceBucket]
-        S3Key: "cfn/data-collection/v3.14.12/layers/common-layer.zip"
+        S3Key: "cfn/data-collection/v3.14.13/layers/common-layer.zip"
       CompatibleRuntimes:
         - python3.11
         - python3.12
