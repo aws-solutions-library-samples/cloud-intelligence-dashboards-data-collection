@@ -77,7 +77,14 @@ def write_summary(results_dir, tests, failures):
              f'- Profile: {cfg.SETTINGS["profile"] or "none (no config file)"}, prefix `{cfg.PREFIX}`',
              f'- Tests: {sum(t[1] == "passed" for t in tests)} passed, {len(failed)} failed, '
              f'{sum(t[1] == "skipped" for t in tests)} skipped' + ('' if tests else ' (no junit.xml: the run stopped before pytest finished)'),
-             f'- CloudFormation failures: {len(failures)}', '']
+             f'- CloudFormation failures: {len(failures)}']
+    info = results_dir / 'run-info.txt'
+    baseline = [line.split(': ', 1)[1] for line in (info.read_text(encoding='utf-8').splitlines() if info.exists() else [])
+                if line.startswith('baseline: ')]
+    if baseline:  # pr-test.sh with a baseline profile: "<ref> (<commit>)", then "deployed" or "FAILED"
+        lines.append(f'- Baseline: {", ".join(baseline)}' + (' (see `baseline.log`; the PR test did not run)' if 'FAILED' in baseline else
+                                                             ' (the PR run updated these stacks)'))
+    lines.append('')
     if failed:
         lines += ['## Failed tests', '', '| Test | Message |', '|---|---|']
         lines += [f'| `{name}` | {msg.replace("|", "/")} |' for name, _, msg in failed] + ['']

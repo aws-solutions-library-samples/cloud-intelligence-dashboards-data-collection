@@ -17,6 +17,9 @@ collection account and the management (payer) account(s). Every module is always
                                     # any case; also y/n, true/false, on/off, 1/0; ask also a, prompt
       workload_stack: cid-workloads-for-testing   # optional: test workload stack (test/workload-stacks) to check or deploy
       workload_preset: all          # Preset parameter used when deploy-workload.sh creates that stack
+      baseline: main                # optional: name of the baseline branch, tag or commit (used by rebaseline)
+      rebaseline: no                # ask | yes | no, pr-test.sh only: remove the stacks, deploy baseline fresh,
+                                    # then test the PR as an update over it (the PR run then skips teardown_before)
     profiles:
       main-dev:
         data_collection: {aws_profile: cid-dev-finops, account_id: '111111111111'}
@@ -44,6 +47,8 @@ DEFAULTS = {
     'teardown_after': 'ask',   # ask: the y/N prompt after the tests, as before
     'workload_stack': None,    # None: no test workload stack is checked or deployed
     'workload_preset': 'all',
+    'baseline': None,          # name of the baseline branch, tag or commit; used only when rebaseline is on
+    'rebaseline': 'no',        # no: test the PR over whatever is deployed, as before
 }
 # Accepted spellings, compared case-insensitively. YAML may also hand over a bool (yes/no/true/false/on/off) or 0/1.
 TEARDOWN_ALIASES = {
@@ -89,9 +94,29 @@ def _load():
     for m in settings['management']:
         if not m.get('aws_profile'):
             raise SystemExit(f'{CONFIG_FILE.name}: every management entry needs an aws_profile ({m})')
-    for key in ('teardown_before', 'teardown_after'):
+    for key in ('teardown_before', 'teardown_after', 'rebaseline'):
         settings[key] = _teardown_choice(key, settings[key])
+    if settings['baseline'] is not None:
+        settings['baseline'] = str(settings['baseline']).strip() or None
+    if settings['rebaseline'] != 'no' and not settings['baseline']:
+        raise SystemExit(f'{CONFIG_FILE.name}: rebaseline is {settings["rebaseline"]} in profile {name} but no baseline '
+                         '(branch name) is set. Add e.g. baseline: main to the profile or to defaults')
     return settings
+
+
+def write_run_config(path, rebaselined):
+    """Write the copy of the config pr-test.sh gives the PR run: baseline and rebaseline removed everywhere
+    (older branches reject unknown keys) and, after a rebaseline, teardown_before: no in the active profile,
+    so the PR run updates the baseline stacks instead of removing them. The copy loses comments."""
+    import yaml  # pylint: disable=import-outside-toplevel
+    cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding='utf-8')) or {}
+    for block in [cfg.get('defaults') or {}] + list((cfg.get('profiles') or {}).values()):
+        if isinstance(block, dict):
+            block.pop('baseline', None)
+            block.pop('rebaseline', None)
+    if rebaselined:
+        cfg['profiles'][cfg['active_profile']]['teardown_before'] = 'no'
+    Path(path).write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')
 
 
 SETTINGS = _load()
@@ -102,6 +127,8 @@ DATA_COLLECTION = SETTINGS['data_collection']
 MANAGEMENT = SETTINGS['management']  # empty: the data collection account is the management account
 TEARDOWN_BEFORE = SETTINGS['teardown_before']  # 'yes' | 'no' | 'ask', already resolved
 TEARDOWN_AFTER = SETTINGS['teardown_after']    # the --no-teardown option still skips it
+BASELINE = SETTINGS['baseline']
+REBASELINE = SETTINGS['rebaseline']  # 'yes' | 'no' | 'ask', already resolved
 
 
 def teardown(when):
@@ -151,10 +178,14 @@ if CONFIG_FILE.exists():
     _check_identities()
     print(f'{CONFIG_FILE.name}: profile {SETTINGS["profile"]}, data collection {DATA_COLLECTION["account_id"]}, '
           f'management {management_account_ids(DATA_COLLECTION["account_id"])}, prefix {PREFIX}, '
-          f'teardown before {TEARDOWN_BEFORE} / after {TEARDOWN_AFTER}', file=sys.stderr)
+          f'teardown before {TEARDOWN_BEFORE} / after {TEARDOWN_AFTER}'
+          + (f', rebaseline {REBASELINE} from {BASELINE}' if REBASELINE != 'no' else ''), file=sys.stderr)
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--write-run-config' and sys.argv[3] in ('rebaselined', 'plain'):
+        write_run_config(sys.argv[2], rebaselined=sys.argv[3] == 'rebaselined')
+        sys.exit(0)
     if CONFIG_FILE.exists():
         q = shlex.quote
         lines = [f'PREFIX={q(PREFIX)}', f'BUCKET_PREFIX={q(BUCKET_PREFIX)}',
@@ -167,4 +198,7 @@ if __name__ == '__main__':
         if SETTINGS['workload_stack']:
             lines.append(f'WORKLOAD_STACK={q(SETTINGS["workload_stack"])}')
             lines.append(f'WORKLOAD_PRESET={q(SETTINGS["workload_preset"])}')
+        if REBASELINE != 'no':
+            lines.append(f'BASELINE={q(BASELINE)}')
+            lines.append(f'REBASELINE={q(REBASELINE)}')
         print('\n'.join(lines))

@@ -12,7 +12,9 @@ how to read a failure. For reviewing the code itself, see [pr-review.md](../pr-r
 | `test/test-harness.config.yaml` | Your accounts: AWS profiles, region, prefixes, management accounts, teardown, workload stack. Gitignored; start from `test/test-harness-example.config.yaml`. Without it, the current credentials' account is used for everything |
 | `test/workload-stacks/deploy-workload.sh` | Creates or updates the test workload stack, so the modules have resources to collect. Deploy once per account and keep it |
 | `test/pr-test.sh <branch \| pr/<n>>` | Checks the ref out into a temporary worktree, runs the from-scratch test there, writes `test/results/<ref>-<time>/` |
+| `--harness=auto\|own\|this` | Which `test/` runs. `auto` (default): the ref's own when it has `test/test_harness_config.py`, otherwise this checkout's copied over it (refs from before the config-file harness was merged; `test_from_scratch.py` stays the ref's). Use `own` for module PRs, which add their module to `test/utils.py`: `this` replaces that file and warns |
 | `test/run-test-from-scratch.sh` | The test itself: uploads templates, deploys the stacks, triggers collection, checks the Athena tables |
+| `test/baseline.py` | `teardown` / `deploy` for a `rebaseline` run, called by `pr-test.sh` (`run-test-from-scratch.sh --deploy-only` for the deploy) |
 | `test/collect_results.py` | Writes `summary.md`: test results and CloudFormation failures, including nested stacks. Read-only |
 | `test/diagnose.sh` | Module Lambda and Step Function errors of the last run |
 
@@ -31,6 +33,15 @@ Deploy them once if the change needs CUR 2.0, FOCUS, Cost Optimization Hub or Ca
   reads `AWS_REGION` first, so a stray value in the shell otherwise sends some calls elsewhere.
 - **Teardown:** `teardown_before: yes` removes stacks of an earlier run. `teardown_after: ask` prompts,
   which needs a terminal; use `yes` or `no` for unattended runs. `--no-teardown` keeps the stacks.
+- **Upgrade test (`rebaseline`):** `baseline` names the branch, tag or commit with the current production
+  code (for example `main`); `rebaseline: yes` (or `ask`, which prompts) makes `pr-test.sh` remove the test
+  stacks, deploy `baseline` fresh in a second worktree, and run the PR test only if every baseline stack
+  completes. The PR run then updates those stacks (it ignores `teardown_before`). `origin/<baseline>` is
+  fetched when it exists. `rebaseline` without `baseline` stops the run when the config loads. The
+  baseline is deployed with the harness of your checkout, because older branches can't read the config;
+  parameters the baseline templates don't declare are dropped and listed in `baseline.log`. The PR run
+  still empties the data bucket before collecting, so it checks that the stack update succeeds and that
+  collection works afterwards, not that old partitions survive (for that, follow coding-standards §6.7).
 
 ## 3. Run
 
@@ -49,6 +60,8 @@ Start with `summary.md`, then:
 
 | Symptom | Look at |
 |---|---|
+| Rebaseline failed (`Baseline: ... FAILED` in the summary) | `baseline.log`. The PR test did not run; the failure is in the baseline ref or its parameters, not in the PR |
+| `Deploy failed, not running collection or tests` (every test errors) | The message names each stack that is not COMPLETE in each account and its first failure reason. A failed create is deleted, so the stack is "missing". Example: `You must enable organizations access to operate a service managed stack set` = run `aws cloudformation activate-organizations-access` in that management account |
 | A stack failed | The CloudFormation failures table. The first failure is the cause; later ones are usually "cancelled" or rollbacks (filtered out) |
 | `Validation failed` with no resource | `aws cloudformation describe-events --stack-name <stack>`: the `VALIDATION_ERROR` event names the resource, for example a bucket name that already exists |
 | An Athena table is empty | `test/diagnose.sh`, then `s3://<bucket>/logs/modules/` for the module's error log (implementation.md, Failure handling) |

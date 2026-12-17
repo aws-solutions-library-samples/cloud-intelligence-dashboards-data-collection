@@ -16,6 +16,8 @@ defaults:
   teardown_after: ask                    # ask | yes | no: remove the stacks after the tests (ask = y/N prompt)
   workload_stack: cid-workloads-for-testing  # optional: test workload stack, checked by pr-test.sh, deployed by deploy-workload.sh
   workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
+  rebaseline: no                         # ask | yes | no (pr-test.sh): remove the stacks and deploy baseline fresh before testing the PR
+  baseline: main                         # branch, tag or commit with the current production code (used by rebaseline)
 
 profiles:
   # Same as running without a config file, but with an explicit AWS profile: one account is both roles.
@@ -36,4 +38,20 @@ profiles:
     data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
     management:
       - {aws_profile: example-pr-payer, account_id: '555555555555'}
+
+  pr-update:
+    description: PR environment testing of an update process.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+
+  # rebaseline (pr-test.sh only): remove the test stacks, deploy the baseline branch, tag or commit fresh, and
+  # only if every stack completes, test the PR as an update over it (the PR run then skips teardown_before).
+  pr-update-full:
+    description: PR environment testing of an update process. This ensures the current main branch is deployed first.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+    rebaseline: yes
+
 

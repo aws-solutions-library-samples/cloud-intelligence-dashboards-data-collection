@@ -198,8 +198,23 @@ def grant_template_read(bucket, account_ids):
     s3c.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
 
 
+def declared_parameters(cloudformation, url, parameters):
+    '''Drop parameters the template does not declare (CloudFormation rejects them). This lets one harness
+    deploy another branch's templates, e.g. a baseline from main where module parameters were renamed.'''
+    try:
+        declared = {p['ParameterKey'] for p in cloudformation.get_template_summary(TemplateURL=url)['Parameters']}
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(f'cannot read the parameters of {url}, passing all of them: {exc}')
+        return parameters
+    dropped = [p['ParameterKey'] for p in parameters if p['ParameterKey'] not in declared]
+    if dropped:
+        logger.warning(f'{url.rsplit("/", 1)[-1]} does not declare {", ".join(dropped)}: not passed')
+    return [p for p in parameters if p['ParameterKey'] in declared]
+
+
 def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dict]):
 
+    parameters = declared_parameters(cloudformation, url, parameters)
     options = dict(
         StackName=stack_name,
         Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM', 'CAPABILITY_AUTO_EXPAND'],
@@ -273,6 +288,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
                 {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
                 {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
                 {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},  # name on main since #502; the undeclared one is dropped
            ]
         )
 
@@ -318,6 +334,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
             {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
             {'ParameterKey': 'IncludeRDSModule',          'ParameterValue': "yes"},
             {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
+            {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},  # name on main since #502; the undeclared one is dropped
         ]
     )
 
@@ -348,6 +365,47 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
     watch_stacks(cloudformation, [
         f'{PREFIX}SupportCaseSummarizationStack'
     ])
+
+    problems = stack_problems(cloudformation, account_id, read_targets)
+    if problems:  # stop here: collection and every table test would fail without these stacks
+        raise RuntimeError('Deploy failed, not running collection or tests: ' + '; '.join(problems))
+    logger.info('All stacks deployed')
+
+
+def _failure_reason(cloudformation, stack_name):
+    '''First FAILED reason of the latest stack with this name, including one deleted after a failed create.'''
+    try:
+        summaries = [s for s in cloudformation.get_paginator('list_stacks').paginate().search('StackSummaries')
+                     if s['StackName'] == stack_name]
+        stack_id = max(summaries, key=lambda s: s['CreationTime'])['StackId']
+        events = cloudformation.describe_stack_events(StackName=stack_id)['StackEvents']
+        failed = [e for e in reversed(events) if 'FAILED' in e['ResourceStatus'] and e.get('ResourceStatusReason')
+                  and 'cancelled' not in e['ResourceStatusReason']]
+        return f"{failed[0]['LogicalResourceId']}: {failed[0]['ResourceStatusReason']}" if failed else 'no failure reason found'
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return f'reason unknown ({exc})'
+
+
+def stack_problems(cloudformation, account_id, read_targets=None):
+    '''Stacks of this run that are not CREATE_COMPLETE or UPDATE_COMPLETE, as "<account> <stack>: <status> (<reason>)".
+    A failed create is deleted (OnFailure=DELETE), so a missing stack counts as failed.'''
+    read_stack = f'{PREFIX}OptimizationDataReadPermissionsStack'
+    checks = [(cloudformation, account_id, f'{PREFIX}OptimizationDataCollectionStack'),
+              (cloudformation, account_id, f'{PREFIX}SupportCaseSummarizationStack')]
+    if cfg.MANAGEMENT:
+        checks += [(cfg.session_for(m).client('cloudformation'), m['account_id'], read_stack) for m in cfg.MANAGEMENT]
+    else:
+        checks.append((cloudformation, account_id, read_stack))
+    problems = []
+    for client, account, stack_name in checks:
+        try:
+            status = client.describe_stacks(StackName=stack_name)['Stacks'][0]['StackStatus']
+        except client.exceptions.ClientError:
+            status = 'missing'
+        logger.info(f'{account} {stack_name}: {status}')
+        if status not in ('CREATE_COMPLETE', 'UPDATE_COMPLETE'):
+            problems.append(f'{account} {stack_name}: {status} ({_failure_reason(client, stack_name)})')
+    return problems
 
 
 def launch_(state_machine_arns, lambda_arns=None, lambda_norun_arns=None, wait=True):
@@ -510,7 +568,7 @@ def trigger_update(account_id):
     launch_(state_machine_arns, lambda_arns, lambda_norun_arns, wait=True)
 
 
-def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=True):
+def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=True):  # pylint: disable=unused-argument  # athena kept for callers
     ''' delete the stacks, data and tables. ask=False skips the y/N prompt (teardown_before/after: yes in the config) '''
     if ask:
         try:
@@ -527,22 +585,25 @@ def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=T
     except Exception as exc:
         logger.warning(f'Exception: {exc}')
 
-    for stack_name in [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-        f'{PREFIX}SupportCaseSummarizationStack'
-        ]:
-        try:
-            cloudformation.delete_stack(StackName=stack_name)
-            logger.info(f'deleting {stack_name} initiated')
-        except cloudformation.exceptions.ClientError as exc:
-            logger.error(f'{stack_name} {exc}')
-
-    watch_stacks(cloudformation, [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-        f'{PREFIX}SupportCaseSummarizationStack',
-    ])
+    stop_executions()  # a collection still running from an earlier run writes to the bucket after it is emptied
+    # Summarization imports the data collection stack's bucket export, so CloudFormation refuses to delete the
+    # data collection stack while summarization exists ("Cannot delete export ... in use"): delete it first.
+    # The data bucket must be empty when its stack is deleted, so empty it again right before, and once more on a retry.
+    groups = ([f'{PREFIX}SupportCaseSummarizationStack'],
+              [f'{PREFIX}OptimizationDataReadPermissionsStack', f'{PREFIX}OptimizationDataCollectionStack'],
+              [f'{PREFIX}OptimizationDataCollectionStack'])  # retry, only if the delete failed
+    for number, group in enumerate(groups):
+        if number == 2 and not _exists(cloudformation, group[0]):
+            break
+        if number:
+            clean_bucket(s3=s3, s3client=s3client, account_id=account_id)
+        for stack_name in group:
+            try:
+                cloudformation.delete_stack(StackName=stack_name)
+                logger.info(f'deleting {stack_name} initiated' + (' (retry)' if number == 2 else ''))
+            except cloudformation.exceptions.ClientError as exc:
+                logger.error(f'{stack_name} {exc}')
+        watch_stacks(cloudformation, list(group))
     for management in cfg.MANAGEMENT:  # read permissions in the management accounts from the config
         read_cloudformation = cfg.session_for(management).client('cloudformation')
         try:
@@ -556,19 +617,73 @@ def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=T
             revoke_template_read(os.environ['bucket'])
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.warning(f'template read grant not removed from {os.environ["bucket"]}: {exc}')
-    try:
-        logger.info('Deleting all athena tables in optimization_data')
-        tables = athena.list_table_metadata(CatalogName='AwsDataCatalog', DatabaseName='optimization_data')['TableMetadataList']
-        for table in tables:
-            logger.info('Deleting ' + table["Name"])
-            athena_query(athena=athena, sql_query=f'DROP TABLE `{table["Name"]}`;', database='optimization_data')
-    except Exception:
-        pass
-
+    left = remaining_stacks(cloudformation)
+    if left:  # a surviving stack would be updated, not recreated, so the tables dropped below would never come back
+        raise RuntimeError('Teardown incomplete, stacks still exist (tables kept): ' + '; '.join(left))
+    # No Athena queries from here on: their results go to the data bucket, and Athena creates that bucket again
+    # if it is missing, which then fails the next create of the data collection stack ("already exists").
+    # Deleting the Glue database deletes its tables too.
     try:
         glue.delete_database(CatalogId='AwsDataCatalog', Name='optimization_data')
-    except Exception:
+        logger.info('Deleted Glue database optimization_data and its tables')
+    except glue.exceptions.EntityNotFoundException:
         pass
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(f'Glue database optimization_data not deleted: {exc}')
+    delete_orphan_data_bucket(s3, s3client, account_id)
+
+
+
+def delete_orphan_data_bucket(s3, s3client, account_id):
+    '''Delete the data bucket when it outlived its stack (for example recreated by an Athena query): a leftover
+    bucket fails the next create of the data collection stack. Called only after that stack is gone.'''
+    bucket_name = f'{BUCKET_PREFIX}{account_id}'
+    try:
+        s3client.head_bucket(Bucket=bucket_name)
+    except s3client.exceptions.ClientError:
+        return
+    logger.info(f'Deleting leftover data bucket {bucket_name}')
+    s3.Bucket(bucket_name).object_versions.delete()
+    s3client.delete_bucket(Bucket=bucket_name)
+
+
+def _exists(cloudformation, stack_name):
+    '''True while the stack exists (including DELETE_FAILED).'''
+    try:
+        cloudformation.describe_stacks(StackName=stack_name)
+        return True
+    except cloudformation.exceptions.ClientError:
+        return False
+
+
+def stop_executions():
+    '''Stop running executions of this prefix's state machines in the data collection account.'''
+    sfn = boto3.client('stepfunctions')
+    for machine in sfn.get_paginator('list_state_machines').paginate().search('stateMachines'):
+        if not machine['name'].startswith(PREFIX):
+            continue
+        for execution in sfn.get_paginator('list_executions').paginate(stateMachineArn=machine['stateMachineArn'],
+                                                                       statusFilter='RUNNING').search('executions'):
+            try:
+                sfn.stop_execution(executionArn=execution['executionArn'], cause='CID test teardown')
+                logger.info(f"stopped {machine['name']} execution {execution['name']}")
+            except sfn.exceptions.ClientError as exc:
+                logger.warning(f"{machine['name']}: {exc}")
+
+
+def remaining_stacks(cloudformation):
+    '''Test stacks that still exist after a teardown, with the reason a delete failed or was canceled.'''
+    checks = [(cloudformation, f'{PREFIX}{name}') for name in
+              ('SupportCaseSummarizationStack', 'OptimizationDataCollectionStack', 'OptimizationDataReadPermissionsStack')]
+    checks += [(cfg.session_for(m).client('cloudformation'), f'{PREFIX}OptimizationDataReadPermissionsStack') for m in cfg.MANAGEMENT]
+    left = []
+    for client, stack_name in checks:
+        try:
+            stack = client.describe_stacks(StackName=stack_name)['Stacks'][0]
+        except client.exceptions.ClientError:
+            continue  # deleted
+        left.append(f"{stack_name}: {stack['StackStatus']} ({stack.get('StackStatusReason') or _failure_reason(client, stack_name)})")
+    return left
 
 def trigger_kiro_collection(account_id):
     """Seed a Kiro user-activity report at today's partition and run the collector.

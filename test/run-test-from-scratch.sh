@@ -30,14 +30,11 @@ except Exception as e:
     print(f'Bucket cleanup: {e}')
 " 2>/dev/null
 
-    # Delete stacks
+    # Delete stacks one at a time: summarization imports the data collection stack's bucket export, so the
+    # data collection stack can only be deleted after it (retry with --retain-resources if DELETE_FAILED)
     for stack in "${PREFIX}SupportCaseSummarizationStack" "${PREFIX}OptimizationDataCollectionStack" "${PREFIX}OptimizationDataReadPermissionsStack"; do
         echo "Deleting $stack..."
         aws cloudformation delete-stack --stack-name "$stack" 2>/dev/null
-    done
-
-    # Wait for deletion (retry if DELETE_FAILED)
-    for stack in "${PREFIX}SupportCaseSummarizationStack" "${PREFIX}OptimizationDataCollectionStack" "${PREFIX}OptimizationDataReadPermissionsStack"; do
         echo "Waiting for $stack to delete..."
         aws cloudformation wait stack-delete-complete --stack-name "$stack" 2>/dev/null
         # Retry with --retain-resources if stuck
@@ -85,6 +82,12 @@ fi
 
 # upload files
 ./data-collection/utils/upload.sh "$bucket"
+
+# --deploy-only (used by pr-test.sh for a rebaseline): deploy the stacks of this checkout, no tests
+if [ "${1:-}" = "--deploy-only" ]; then
+    python3 "$(dirname "$0")/baseline.py" deploy
+    exit $?
+fi
 
 # run test
 python3 "$(dirname "$0")/test_from_scratch.py" "$@"
