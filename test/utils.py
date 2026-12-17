@@ -287,8 +287,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
                 {'ParameterKey': 'IncludeResilienceHubModule',      'ParameterValue': "yes"},
                 {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
                 {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
-                {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
-                {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},  # name on main since #502; the undeclared one is dropped
+                {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},
            ]
         )
 
@@ -333,8 +332,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
             {'ParameterKey': 'IncludeReferenceModule',          'ParameterValue': "yes"},
             {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
             {'ParameterKey': 'IncludeRDSModule',          'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeDevOpsAgentModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},  # name on main since #502; the undeclared one is dropped
+            {'ParameterKey': 'IncludeOpsAgentModule',        'ParameterValue': "yes"},
         ]
     )
 
@@ -527,6 +525,7 @@ def trigger_update(account_id):
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}inventory-WorkSpaces-StateMachine',
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}inventory-RdsDbClusters-StateMachine',
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}inventory-EKSClusters-StateMachine',
+        f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}inventory-DocdbInstances-StateMachine',
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}rds-usage-StateMachine',
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}transit-gateway-StateMachine',
         f'arn:{partition}:states:{region}:{account_id}:stateMachine:{PREFIX}trusted-advisor-StateMachine',

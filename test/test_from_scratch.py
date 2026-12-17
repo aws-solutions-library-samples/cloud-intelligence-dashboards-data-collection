@@ -38,7 +38,7 @@ import time
 import pytest
 import boto3
 
-from utils import athena_query, BUCKET_PREFIX
+from utils import athena_query, BUCKET_PREFIX, PREFIX
 
 from utils import create_case, trigger_collection, get_case_data, clean_bucket
 
@@ -112,6 +112,10 @@ def test_inventory_network_interfaces_functions_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."inventory_network_interfaces_data" LIMIT 10;')
     assert len(data) > 0, 'inventory-network-interfaces-data'
 
+def test_inventory_docdb_instances_data(athena):
+    data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."inventory_docdb_instances_data" LIMIT 10;')
+    assert len(data) > 0, 'inventory_docdb_instances_data is empty'
+
 def test_rds_usage_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."rds_usage_data" LIMIT 10;')
     assert len(data) > 0, 'rds_usage_data is empty'
@@ -132,15 +136,15 @@ def test_transit_gateway_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."transit_gateway_data" LIMIT 10;')
     assert len(data) > 0, 'transit_gateway_data is empty'
 
-def test_devops_agent_tables_exist_with_expected_columns(athena):
-    """ The devops_agent tables can legitimately be empty: rows only appear when the test account uses
-    AWS DevOps Agent (Agent Spaces with recent tasks). Assert the module created each table with its key columns.
+def test_ops_agent_tables_exist_with_expected_columns(athena):
+    """ The ops_agent tables can legitimately be empty: rows only appear when the test account uses
+    AWS Ops Agent (Agent Spaces with recent tasks). Assert the module created each table with its key columns.
     """
     expected = {
-        'devops_agent_tasks_data': {'account_id', 'agent_space_id', 'task_id', 'task_type', 'status', 'reference_system', 'linked_recommendations', 'execution_id', 'created_at'},
-        'devops_agent_journal_records_data': {'account_id', 'task_id', 'execution_id', 'record_id', 'record_type', 'created_at', 'finding_type', 'resolution', 'text'},
-        'devops_agent_tool_usage_data': {'account_id', 'task_id', 'record_id', 'tool_name', 'tool_use_id', 'status', 'aws_service', 'error_class', 'logs_bytes_scanned'},
-        'devops_agent_account_usage_data': {'account_id', 'region', 'usage_period_start', 'investigation_hours', 'on_demand_hours'},
+        'ops_agent_tasks_data': {'account_id', 'agent_space_id', 'task_id', 'task_type', 'status', 'reference_system', 'linked_recommendations', 'execution_id', 'created_at'},
+        'ops_agent_journal_records_data': {'account_id', 'task_id', 'execution_id', 'record_id', 'record_type', 'created_at', 'finding_type', 'resolution', 'text'},
+        'ops_agent_tool_usage_data': {'account_id', 'task_id', 'record_id', 'tool_name', 'tool_use_id', 'status', 'aws_service', 'error_class', 'logs_bytes_scanned'},
+        'ops_agent_account_usage_data': {'account_id', 'region', 'usage_period_start', 'investigation_hours', 'on_demand_hours'},
     }
     for table, columns in expected.items():
         data = athena_query(
@@ -214,6 +218,13 @@ def test_compute_optimizer_export_triggered(compute_optimizer, start_time):
     jobs_failed = [job for job in jobs_since_start if job.get('status') == 'failed']
     assert len(jobs_failed) == 0, f'Some jobs failed {jobs_failed}'
     # TODO: check how we can add better test, taking into account 15-30 mins delay of export in CO
+
+def test_common_layer_deployed(lambda_client):
+    """The main stack always deploys the common layer; modules attach it only when they opt in."""
+    layer_name = f'{PREFIX}Common-Layer'
+    versions = lambda_client.list_layer_versions(LayerName=layer_name)['LayerVersions']
+    assert versions, f'{layer_name} is not deployed'
+
 
 def test_health_events_data(athena):
     data = athena_query(athena=athena, sql_query='SELECT * FROM "optimization_data"."health_events_detail_data" LIMIT 10;')
