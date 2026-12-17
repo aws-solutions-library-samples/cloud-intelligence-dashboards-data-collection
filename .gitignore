@@ -198,4 +198,3 @@ _wip/
 local-test
 .pylintrc
 localruntest.sh
-test/results/
