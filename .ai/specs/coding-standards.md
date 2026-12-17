@@ -187,8 +187,6 @@ us before — e.g. `event_metadata` in the Health module). Rules:
   response shape, and the Lambda conforms every record to the table before
   writing (`common.record_schema.RecordSchema`). Reference:
   `data-collection/samples/hello-dc/module-hello-dc.yaml`.
-  **Not on `main` yet** (see §2.5): until the common layer is merged, build the
-  key inline in the module Lambda with the same layout.
 
 ### 1.9 Template Versions in Nested-Stack URLs
 
@@ -329,15 +327,27 @@ Standard inline suppressions used in Lambda code:
 
 ### 2.5 Common Lambda Layer
 
-> **Status: not on `main` yet.** The layer, `samples/hello-dc/`, `DcUtils` and
-> `common.record_schema` are on the unmerged `erichre-common-layer` branch. Until
-> it is merged, new modules use a self-contained inline Lambda (`Code.ZipFile`)
-> that follows §2.1–§2.4 and §2.6–§2.8. Don't import or reference these names.
-
 - Source of truth: `data-collection/deploy/source/common/` (versioned by
   `__version__` in `__init__.py`). `local-test/lambdas/common` is a symlink to it.
 - Build with `data-collection/utils/layer-utils/common-layer-build.sh` →
   `data-collection/deploy/layers/common-layer.zip` (gitignored; uploaded by `upload.sh`).
+  `release.sh` and `test/run-test-from-scratch.sh` build it automatically.
+- One shared layer, always created by `deploy-data-collection.yaml` as
+  `${ResourcePrefix}Common-Layer` (`CommonLayerVersion`, exported as
+  `<stack>-CommonLayerArn`), from the release-versioned key
+  `cfn/data-collection/v<version>/layers/common-layer.zip`. Do not create a
+  per-module copy of the layer.
+- Modules opt in; the main stack does not pass the layer to nested stacks by
+  default. To use it from a module: add a `CommonLayerArn` parameter to the
+  module template and attach it to the Lambda's `Layers` (next to the Boto3
+  layer entry if the module uses one), then add
+  `CommonLayerArn: !Ref CommonLayerVersion` to that module's nested-stack
+  `Parameters` in `deploy-data-collection.yaml`. The Lambda can then
+  `from common.module import DataCollectionModule`. Only add the layer to a
+  module that imports it.
+- Any change to `common/` must be regression-tested against every module that
+  imports it (today: `samples/hello-dc/` only, which is a reference sample and
+  is not deployed by the main stack).
 - Modules subclass `common.module.DataCollectionModule`, declare `MODULE` and
   `COLLECTORS`, and override hooks rather than copying superclass code:
   `session_for` (credentials), `output_key` (S3 layout), `conform` (record shape).
