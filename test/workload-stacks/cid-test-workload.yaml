@@ -3,11 +3,11 @@ Description: >-
   CID test workload. Smallest set of resources that gives every CID data-collection module
   something to collect. Deploy in a member (linked) account, not the payer. A manager Lambda
   runs on EventBridge Scheduler once a week: it starts stoppable resources, creates the
-  resources that cannot be stopped (OpenSearch, ElastiCache, EKS, Transit Gateway), keeps
+  resources that cannot be stopped (OpenSearch, ElastiCache, EKS, Transit Gateway), starts the WorkSpace, keeps
   everything up for a short window so billing lines are produced, then stops or deletes it.
   Persistent cost is a few dollars per month; the weekly window adds roughly one dollar.
-  EC2, RDS, Aurora and ECS start and stop through EventBridge Scheduler universal targets
-  (instance scheduling). Nested stacks: network.yaml (VPC), compute.yaml (EC2, RDS, Aurora, ECS, Lambda and
+  EC2, RDS, Aurora, DocumentDB and ECS start and stop through EventBridge Scheduler universal targets
+  (instance scheduling). Nested stacks: network.yaml (VPC), compute.yaml (EC2, RDS, Aurora, DocumentDB, ECS, Lambda and
   their schedules), ai-workload.yaml (Bedrock and Kiro usage generators).
   DRAFT: not linted or deployed.
 
@@ -24,6 +24,7 @@ Parameters:
   EnableEc2: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory + compute-optimizer: EC2 instance, EBS volume, ENI, snapshot, AMI'}
   EnableRds: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory + rds-usage: RDS MySQL instance and RDS snapshot'}
   EnableAurora: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory + rds-usage: Aurora Serverless v2 cluster'}
+  EnableDocDb: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory: DocumentDB cluster with one serverless instance'}
   EnableEcs: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. ecs-chargeback: ECS cluster and Fargate service'}
   EnableLambdaInventory: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory: one small Lambda function, invoked weekly'}
   EnableBackup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. backup: vault, weekly plan, tag selection. Backs up whatever tagged EC2/RDS/Aurora resources exist'}
@@ -140,6 +141,22 @@ Parameters:
   EnableOpenSearch: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory: OpenSearch domain created and deleted weekly. No VPC needed'}
   EnableElastiCache: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory: ElastiCache cluster created and deleted weekly. Needs the VPC'}
   EnableEks: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. inventory: EKS cluster created and deleted weekly. Needs the VPC'}
+  EnableWorkSpaces: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'Off unless true, also under Preset=all (WorkSpaces provisioning in this private VPC ends in state ERROR, under investigation). inventory (WorkSpaces) + workspaces-metrics: one Value AutoStop Linux WorkSpace (about 7.25 USD a month plus 0.18 USD per running hour), started for its 60-minute AutoStop timeout each week. Needs the VPC'}
+  WorkSpacesBundleId:
+    Type: String
+    Default: wsb-2144yld8f
+    Description: >-
+      Public bundle for the WorkSpace. Default is Value with Rocky 8 (80 GB root, 10 GB user) in us-east-1, the
+      cheapest AutoStop bundle. List others: aws workspaces describe-workspace-bundles --owner AMAZON
+  WorkSpacesCidr: {Type: String, Default: 10.250.1.0/24, Description: 'Secondary VPC CIDR for the two WorkSpaces subnets'}
+  WorkSpacesAzIds:
+    Type: CommaDelimitedList
+    Default: use1-az4,use1-az6
+    Description: Two AZ IDs where WorkSpaces Personal is available (us-east-1 use1-az2, use1-az4, use1-az6). Change for another Region.
+  WorkSpacesUserEmail:
+    Type: String
+    Default: cid-test-workspace@example.com
+    Description: Email of the IAM Identity Center user the WorkSpace is assigned to. WorkSpaces sends the invitation there; nobody needs to log in.
   EnableTransitGateway: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'custom preset. transit-gateway: Transit Gateway and VPC attachment created and deleted weekly. Needs the VPC'}
   EnableResilienceHub:
     Type: String
@@ -180,6 +197,7 @@ Conditions:
   ModEc2: !Or [!Condition IsAll, !Equals [!Ref EnableEc2, 'true']]
   ModRds: !Or [!Condition IsAll, !Equals [!Ref EnableRds, 'true']]
   ModAurora: !Or [!Condition IsAll, !Equals [!Ref EnableAurora, 'true']]
+  ModDocDb: !Or [!Condition IsAll, !Equals [!Ref EnableDocDb, 'true']]
   ModEcs: !Or [!Condition IsAll, !Equals [!Ref EnableEcs, 'true']]
   ModLambda: !Or [!Condition IsAll, !Equals [!Ref EnableLambdaInventory, 'true']]
   ModBackup: !Or [!Condition IsAll, !Equals [!Ref EnableBackup, 'true']]
@@ -188,6 +206,8 @@ Conditions:
   ModElastiCache: !Or [!Condition IsAll, !Equals [!Ref EnableElastiCache, 'true']]
   ModEks: !Or [!Condition IsAll, !Equals [!Ref EnableEks, 'true']]
   ModTgw: !Or [!Condition IsAll, !Equals [!Ref EnableTransitGateway, 'true']]
+  # Not part of Preset=all yet: provisioning ends in state ERROR in the private (no internet) VPC. Opt in explicitly.
+  ModWorkSpaces: !Equals [!Ref EnableWorkSpaces, 'true']
   UseBedrock: !Or [!Condition IsAll, !Equals [!Ref EnableBedrockGenerator, 'true']]
   UseKiro: !Or [!Condition IsAll, !Equals [!Ref EnableKiroSynthetic, 'true']]
   # Resilience Hub describes the EC2 instance and the RDS instance, so it needs both.
@@ -195,9 +215,9 @@ Conditions:
     - !Or [!Condition IsAll, !Equals [!Ref EnableResilienceHub, 'true']]
     - !Condition ModEc2
     - !Condition ModRds
-  NeedVpc: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModEcs, !Condition ModElastiCache, !Condition ModEks, !Condition ModTgw]
-  NeedDbSubnetGroup: !Or [!Condition ModRds, !Condition ModAurora]
-  UseCompute: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModEcs, !Condition ModLambda]
+  NeedVpc: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModDocDb, !Condition ModEcs, !Condition ModElastiCache, !Condition ModEks, !Condition ModTgw, !Condition ModWorkSpaces]
+  NeedDbSubnetGroup: !Or [!Condition ModRds, !Condition ModAurora, !Condition ModDocDb]
+  UseCompute: !Or [!Condition ModEc2, !Condition ModRds, !Condition ModAurora, !Condition ModDocDb, !Condition ModEcs, !Condition ModLambda]
   UseAi: !Or [!Condition UseBedrock, !Condition UseKiro]
 
 Resources:
@@ -309,7 +329,10 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
-      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        # Resilience Hub assesses with the caller's credentials and reads every resource of the source stack.
+        - !If [UseResilienceHub, !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSResilienceHubAsssessmentExecutionPolicy', !Ref AWS::NoValue]
       Policies:
         - PolicyName: manage-test-workload
           PolicyDocument:
@@ -340,8 +363,10 @@ Resources:
                   - rds:CreateDBSnapshot
                   - rds:DeleteDBSnapshot
                   - rds:AddTagsToResource
+                  - elasticache:CreateReplicationGroup
+                  - elasticache:DeleteReplicationGroup
+                  - elasticache:DescribeReplicationGroups
                   - elasticache:CreateCacheCluster
-                  - elasticache:DeleteCacheCluster
                   - elasticache:DescribeCacheClusters
                   - elasticache:AddTagsToResource
                   - es:CreateDomain
@@ -365,6 +390,50 @@ Resources:
                   - support:CreateCase
                   - support:ResolveCase
                   - iam:CreateServiceLinkedRole
+              # WorkSpaces directory and its IAM Identity Center user, made by the WorkSpacesDirectory custom
+              # resource. The directory and user ids exist only at run time, so these cannot be scoped either.
+              - Effect: Allow
+                Resource: '*'
+                Action:
+                  - workspaces:RegisterWorkspaceDirectory
+                  - workspaces:DeregisterWorkspaceDirectory
+                  - workspaces:DescribeWorkspaceDirectories
+                  - workspaces:DescribeWorkspaces
+                  - workspaces:StartWorkspaces
+                  - workspaces:StopWorkspaces
+                  - workspaces:CreateTags
+                  - identitystore:CreateUser
+                  - identitystore:DeleteUser
+                  - identitystore:GetUserId
+                  # RegisterWorkspaceDirectory creates an Identity Center application with the caller's rights.
+                  - sso:DescribeInstance
+                  - sso:CreateApplication
+                  - sso:DeleteApplication
+                  - sso:DescribeApplication
+                  - sso:PutApplicationGrant
+                  - sso:GetApplicationGrant
+                  - sso:PutApplicationAuthenticationMethod
+                  - sso:PutApplicationAccessScope
+                  - sso:PutApplicationAssignmentConfiguration
+                  - ec2:CreateSecurityGroup
+                  - ec2:DeleteSecurityGroup
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+              - Effect: Allow
+                Action: iam:GetRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/workspaces_DefaultRole'
+              # Resilience Hub reads the app's source stack (the compute nested stack) with the caller's
+              # credentials during PublishAppVersion and StartAppAssessment.
+              - Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ListStackResources
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-*/*'
+              - Effect: Allow
+                Action: tag:GetResources
+                Resource: '*'
               - Effect: Allow
                 Action: iam:PassRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}eks-cluster'
@@ -403,6 +472,7 @@ Resources:
           VOLUME_ID: !If [ModEc2, !GetAtt ComputeStack.Outputs.VolumeId, '']
           DB_INSTANCE_ID: !If [ModRds, !GetAtt ComputeStack.Outputs.DbInstanceId, '']
           CLUSTER_ID: !If [ModAurora, !GetAtt ComputeStack.Outputs.AuroraClusterId, '']
+          DOCDB_CLUSTER_ID: !If [ModDocDb, !GetAtt ComputeStack.Outputs.DocDbClusterId, '']
           ECS_CLUSTER: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsClusterName, '']
           ECS_SERVICE: !If [ModEcs, !GetAtt ComputeStack.Outputs.EcsServiceName, '']
           ECR_CACHE_PREFIX: !If [ModEcs, !Sub '${ResourcePrefix}ecr-public', '']
@@ -430,6 +500,8 @@ Resources:
           KEEP_EC2: !Ref KeepEc2Running
           # Resilience Hub off => RESILIENCE_APP_ARN is empty (set above)
           SUPPORT_CASE: !Ref CreateSupportCase
+          # The WorkSpace is found by user name: its id cannot be passed in, because it depends on this function.
+          WS_USER: !If [ModWorkSpaces, !Sub '${ShortName}-ws', '']
       Code:
         ZipFile: |
           import os, json, time, logging, datetime
@@ -447,6 +519,7 @@ Resources:
           ec, osd, eks = boto3.client('elasticache'), boto3.client('opensearch'), boto3.client('eks')
           bk, co, rh = boto3.client('backup'), boto3.client('compute-optimizer'), boto3.client('resiliencehub')
           sup = boto3.client('support', region_name='us-east-1')
+          ws, ids = boto3.client('workspaces'), boto3.client('identitystore')
 
           ce = boto3.client('ce', region_name='us-east-1')
           BASE = {'cid-test-stack': STACK, 'Project': 'cid-test', 'division': E['TAG_DIVISION'],
@@ -477,7 +550,7 @@ Resources:
               try: return rds.describe_db_clusters(DBClusterIdentifier=i)['DBClusters'][0]['Status']
               except ClientError: return None
           def cache_exists():
-              try: ec.describe_cache_clusters(CacheClusterId=E['CACHE_ID']); return True
+              try: ec.describe_replication_groups(ReplicationGroupId=E['CACHE_ID']); return True
               except ClientError: return False
           def os_exists():
               try: return not osd.describe_domain(DomainName=E['OS_NAME'])['DomainStatus'].get('Deleted')
@@ -501,14 +574,20 @@ Resources:
                   do('rds stop', rds.stop_db_instance, DBInstanceIdentifier=E['DB_INSTANCE_ID'])
               if E['CLUSTER_ID'] and cluster_status(E['CLUSTER_ID']) == 'available':
                   do('aurora stop', rds.stop_db_cluster, DBClusterIdentifier=E['CLUSTER_ID'])
+              # DocumentDB shares the RDS control plane, so the rds client describes and stops it too
+              if E['DOCDB_CLUSTER_ID'] and cluster_status(E['DOCDB_CLUSTER_ID']) == 'available':
+                  do('docdb stop', rds.stop_db_cluster, DBClusterIdentifier=E['DOCDB_CLUSTER_ID'])
               if E['ECS_CLUSTER']:
                   do('ecs down', ecs.update_service, cluster=E['ECS_CLUSTER'], service=E['ECS_SERVICE'], desiredCount=0)
 
           # ---- resources that cannot be stopped: create on up, delete on down
           def create_ephemeral():
               if on('ENABLE_ELASTICACHE') and not cache_exists():
-                  do('elasticache create', ec.create_cache_cluster, CacheClusterId=E['CACHE_ID'],
-                     Engine='valkey', CacheNodeType=E['CACHE_NODE_TYPE'], NumCacheNodes=int(E['CACHE_NODES']),
+                  # Valkey is only available through replication groups (CreateCacheCluster rejects it).
+                  do('elasticache create', ec.create_replication_group, ReplicationGroupId=E['CACHE_ID'],
+                     ReplicationGroupDescription='CID test', Engine='valkey', CacheNodeType=E['CACHE_NODE_TYPE'],
+                     NumCacheClusters=int(E['CACHE_NODES']), AutomaticFailoverEnabled=False,
+                     TransitEncryptionEnabled=True, AtRestEncryptionEnabled=True,
                      CacheSubnetGroupName=E['CACHE_SUBNET_GROUP'], SecurityGroupIds=[E['SECURITY_GROUP_ID']],
                      Tags=tags())
               if on('ENABLE_OPENSEARCH') and not os_exists():
@@ -537,7 +616,7 @@ Resources:
 
           def delete_ephemeral():
               if cache_exists():
-                  do('elasticache delete', ec.delete_cache_cluster, CacheClusterId=E['CACHE_ID'])
+                  do('elasticache delete', ec.delete_replication_group, ReplicationGroupId=E['CACHE_ID'])
               if os_exists():
                   do('opensearch delete', osd.delete_domain, DomainName=E['OS_NAME'])
               if eks_status() in ('ACTIVE', 'FAILED'):
@@ -616,10 +695,73 @@ Resources:
                   do('activate tag ' + k, ce.update_cost_allocation_tags_status,
                      CostAllocationTagsStatus=[{'TagKey': k, 'Status': 'Active'}])
 
+          # ---- WorkSpaces: one AutoStop WorkSpace. Started each week so workspaces-metrics has data;
+          # AutoStop stops it again after 60 minutes, down() stops it in case it is still running.
+          def my_workspaces():
+              if not E.get('WS_USER'):
+                  return []
+              out = []
+              for page in ws.get_paginator('describe_workspaces').paginate():
+                  out += [w for w in page['Workspaces'] if w.get('UserName') == E['WS_USER']]
+              return out
+          def start_workspace():
+              ids_ = [w['WorkspaceId'] for w in my_workspaces() if w['State'] == 'STOPPED']
+              if ids_:
+                  do('workspace start', ws.start_workspaces, StartWorkspaceRequests=[{'WorkspaceId': i} for i in ids_])
+          def stop_workspace():
+              ids_ = [w['WorkspaceId'] for w in my_workspaces() if w['State'] == 'AVAILABLE']
+              if ids_:
+                  do('workspace stop', ws.stop_workspaces, StopWorkspaceRequests=[{'WorkspaceId': i} for i in ids_])
+
+          def ws_directory_create(p, context):
+              # Identity Center user, then a WorkSpaces directory (no Active Directory) backed by that instance.
+              store, user = p['IdentityStoreId'], p['UserName']
+              try:
+                  uid = ids.get_user_id(IdentityStoreId=store, AlternateIdentifier={'UniqueAttribute': {
+                      'AttributePath': 'userName', 'AttributeValue': user}})['UserId']
+              except ClientError:
+                  uid = ids.create_user(IdentityStoreId=store, UserName=user, DisplayName='CID test WorkSpace',
+                                        Name={'GivenName': 'CID', 'FamilyName': 'Test'},
+                                        Emails=[{'Value': p['Email'], 'Type': 'work', 'Primary': True}])['UserId']
+              d = ws.register_workspace_directory(SubnetIds=p['SubnetIds'].split(','), EnableSelfService=False,
+                     Tenancy='SHARED', WorkspaceDirectoryName=f'{P}workspaces', WorkspaceDirectoryDescription='CID test',
+                     UserIdentityType='AWS_IAM_IDENTITY_CENTER', IdcInstanceArn=p['IdcInstanceArn'],
+                     WorkspaceType='PERSONAL', Tags=tags())['DirectoryId']
+              while context.get_remaining_time_in_millis() > 60000:
+                  st = ws.describe_workspace_directories(DirectoryIds=[d])['Directories'][0]['State']
+                  if st == 'REGISTERED':
+                      return d, {'DirectoryId': d, 'UserId': uid}
+                  if st == 'ERROR':
+                      raise RuntimeError(f'WorkSpaces directory {d} is in state ERROR')
+                  time.sleep(15)
+              raise RuntimeError(f'WorkSpaces directory {d} not registered in time')
+
+          def ws_directory_delete(d, p, context):
+              # By name as well as by id: a rollback that cancels the Create sends Delete without the directory id.
+              dirs = {d} if d.startswith('wsd-') else set()
+              for page in ws.get_paginator('describe_workspace_directories').paginate():
+                  dirs |= {x['DirectoryId'] for x in page['Directories']
+                           if x.get('WorkspaceDirectoryName') == f'{P}workspaces' and x['State'] != 'DEREGISTERED'}
+              for dd in dirs:
+                  # The Workspace resource depends on this one, so CloudFormation has started terminating it; wait.
+                  while context.get_remaining_time_in_millis() > 60000:
+                      left = [w for w in ws.describe_workspaces(DirectoryId=dd)['Workspaces'] if w['State'] != 'TERMINATED']
+                      if not left:
+                          break
+                      time.sleep(20)
+                  do('workspaces directory deregister', ws.deregister_workspace_directory, DirectoryId=dd)
+              try:
+                  uid = ids.get_user_id(IdentityStoreId=p['IdentityStoreId'], AlternateIdentifier={'UniqueAttribute': {
+                      'AttributePath': 'userName', 'AttributeValue': p['UserName']}})['UserId']
+                  do('identity center user delete', ids.delete_user, IdentityStoreId=p['IdentityStoreId'], UserId=uid)
+              except ClientError:
+                  pass
+
           # ---- phases. EC2, RDS, Aurora and ECS start/stop come from EventBridge Scheduler universal targets.
           def up(event):
               create_ephemeral()
               persistent_items()
+              start_workspace()
               if event.get('primary'):
                   resilience_assessment()
                   activate_cost_allocation_tags()
@@ -633,6 +775,7 @@ Resources:
 
           def down(event):
               delete_ephemeral()
+              stop_workspace()
 
           def purge_ecr_cache():
               # Repositories the ECS pull-through cache created; deleting the rule leaves them behind.
@@ -658,10 +801,19 @@ Resources:
               purge_persistent()
 
           def custom_resource(event, context):
-              status, reason = cfnresponse.SUCCESS, ''
-              action, rt = event['ResourceProperties'].get('Action'), event['RequestType']
+              status, reason, data = cfnresponse.SUCCESS, '', {}
+              props = event['ResourceProperties']
+              action, rt = props.get('Action'), event['RequestType']
+              physical = event.get('PhysicalResourceId') or f'{action}-{STACK}'
               try:
-                  if action == 'setup' and rt in ('Create', 'Update'):
+                  if action == 'workspaces-directory':
+                      if rt == 'Create':
+                          physical, data = ws_directory_create(props, context)
+                      elif rt == 'Update':
+                          data = {'DirectoryId': physical}  # nothing to change in place
+                      else:
+                          ws_directory_delete(physical, props, context)
+                  elif action == 'setup' and rt in ('Create', 'Update'):
                       if on('ENABLE_CO'):
                           do('compute optimizer opt-in', co.update_enrollment_status, status='Active')
                       stop_stoppables()  # park the freshly created workload; the schedules own it from here
@@ -670,7 +822,10 @@ Resources:
                       teardown(context)
               except Exception as e:
                   status, reason = cfnresponse.FAILED, repr(e)[:500]
-              cfnresponse.send(event, context, status, {}, f'{action}-{STACK}', reason=reason)
+                  # A failed Create must not leave a physical id that Delete would try to deregister.
+                  if rt == 'Create' and action == 'workspaces-directory':
+                      physical = f'failed-{action}-{STACK}'
+              cfnresponse.send(event, context, status, data, physical, reason=reason)
 
           def handler(event, context):
               A.clear()
@@ -702,6 +857,65 @@ Resources:
         - !If [NeedVpc, !Ref NetworkStack, '']
         - !If [ModEks, !Ref EksRole, '']
         - !If [ModBackup, !Ref BackupVault, '']
+
+  # ---------------------------------------------------------------- inventory + workspaces-metrics: WorkSpaces
+  # Simple AD is closed to new customers, so the WorkSpace uses an IAM Identity Center directory instead
+  # (account instance of Identity Center in this account, no Active Directory, no directory cost).
+  WorkSpacesDefaultRole:
+    Type: AWS::IAM::Role
+    Condition: ModWorkSpaces
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: WorkSpaces requires this exact role name
+    Properties:
+      RoleName: workspaces_DefaultRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: workspaces.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonWorkSpacesServiceAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonWorkSpacesSelfServiceAccess'
+
+  # One account instance per account. Fails if this account already has one.
+  IdentityCenterInstance:
+    Type: AWS::SSO::Instance
+    Condition: ModWorkSpaces
+    Properties:
+      Name: !Sub '${ResourcePrefix}workspaces'
+
+  WorkSpacesDirectory:
+    Type: Custom::CidTestWorkSpacesDirectory
+    Condition: ModWorkSpaces
+    DependsOn: [WorkSpacesDefaultRole, ManagerLogGroup]
+    Properties:
+      ServiceToken: !GetAtt ManagerFunction.Arn
+      Action: workspaces-directory
+      SubnetIds: !GetAtt NetworkStack.Outputs.WorkSpacesSubnetIds
+      IdcInstanceArn: !GetAtt IdentityCenterInstance.InstanceArn
+      IdentityStoreId: !GetAtt IdentityCenterInstance.IdentityStoreId
+      UserName: !Sub '${ShortName}-ws'
+      Email: !Ref WorkSpacesUserEmail
+
+  Workspace:
+    Type: AWS::WorkSpaces::Workspace
+    Condition: ModWorkSpaces
+    Properties:
+      DirectoryId: !GetAtt WorkSpacesDirectory.DirectoryId
+      UserName: !Sub '${ShortName}-ws'
+      BundleId: !Ref WorkSpacesBundleId
+      WorkspaceProperties:
+        RunningMode: AUTO_STOP
+        RunningModeAutoStopTimeoutInMinutes: 60
+        ComputeTypeName: VALUE
+        RootVolumeSizeGib: 80
+        UserVolumeSizeGib: 10
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: cid-test-stack, Value: !Ref AWS::StackName}
 
   # ---------------------------------------------------------------- schedules
   SchedulerRole:
@@ -781,6 +995,9 @@ Resources:
         CreateDbSubnetGroup: !If [NeedDbSubnetGroup, 'true', 'false']
         CreateCacheSubnetGroup: !If [ModElastiCache, 'true', 'false']
         CreateEcrEndpoints: !If [ModEcs, 'true', 'false']
+        CreateWorkSpacesSubnets: !If [ModWorkSpaces, 'true', 'false']
+        WorkSpacesCidr: !Ref WorkSpacesCidr
+        WorkSpacesAzIds: !Join [',', !Ref WorkSpacesAzIds]
 
   # ================================================================ compute (nested stack)
   # EC2, EBS, RDS, Aurora, ECS, the inventory Lambda and their start/stop schedules: compute.yaml.
@@ -793,6 +1010,7 @@ Resources:
         EnableEc2: !If [ModEc2, 'true', 'false']
         EnableRds: !If [ModRds, 'true', 'false']
         EnableAurora: !If [ModAurora, 'true', 'false']
+        EnableDocDb: !If [ModDocDb, 'true', 'false']
         EnableEcs: !If [ModEcs, 'true', 'false']
         EnableLambdaInventory: !If [ModLambda, 'true', 'false']
         KeepEc2Running: !Ref KeepEc2Running
@@ -862,3 +1080,6 @@ Outputs:
   BackupVaultName:
     Condition: ModBackup
     Value: !Ref BackupVault
+  WorkSpaceId:
+    Condition: ModWorkSpaces
+    Value: !Ref Workspace

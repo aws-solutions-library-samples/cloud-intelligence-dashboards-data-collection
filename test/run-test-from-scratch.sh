@@ -7,7 +7,8 @@ PREFIX="CID-DC-"
 BUCKET_PREFIX="cid-data-"
 MGMT_PROFILES=""
 # optional test-harness.config.yaml next to this script: prefixes, AWS profiles, region, management accounts
-harness_cfg=$(python3 "$(dirname "$0")/test_harness_config.py") || exit 1
+. "$(dirname "$0")/python-env.sh" || exit 1
+harness_cfg=$("$PYTHON" "$(dirname "$0")/test_harness_config.py") || exit 1
 eval "$harness_cfg"
 account_id=$(aws sts get-caller-identity --query "Account" --output text)
 bucket=cid-$account_id-test
@@ -20,7 +21,7 @@ if [ "$1" = "--teardown" ]; then
 
     # Empty data bucket (including versioned objects)
     echo "Emptying bucket $BUCKET_NAME..."
-    python3 -c "
+    "$PYTHON" -c "
 import boto3
 s3 = boto3.resource('s3')
 try:
@@ -78,7 +79,7 @@ if ! aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
 fi
 
 # build lambda layers
-./data-collection/utils/layer-utils/boto3-layer-build.sh
+./data-collection/utils/layer-utils/boto3-layer-build.sh || { echo "ERROR: boto3 layer build failed"; exit 1; }
 ./data-collection/utils/layer-utils/common-layer-build.sh || { echo "ERROR: common layer build failed"; exit 1; }
 
 # upload files
@@ -86,9 +87,9 @@ fi
 
 # --deploy-only (used by pr-test.sh for a rebaseline): deploy the stacks of this checkout, no tests
 if [ "${1:-}" = "--deploy-only" ]; then
-    python3 "$(dirname "$0")/baseline.py" deploy
+    "$PYTHON" "$(dirname "$0")/baseline.py" deploy
     exit $?
 fi
 
 # run test
-python3 "$(dirname "$0")/test_from_scratch.py" "$@"
+"$PYTHON" "$(dirname "$0")/test_from_scratch.py" "$@"

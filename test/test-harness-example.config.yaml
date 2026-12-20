@@ -6,6 +6,10 @@
 # Pick the environment here; there are no command-line options for it.
 active_profile: dev
 
+# Optional. The Python every harness script uses (and python3/pip3 in the build scripts they call).
+# Absolute, ~/..., or relative to the repo root. Default: .venv/bin/python. PYTHON in the environment wins.
+# python: .venv/bin/python
+
 # Optional. Applies to every profile; a profile can override any of these.
 defaults:
   prefix: CID-DC-                        # ResourcePrefix and stack names
@@ -18,6 +22,8 @@ defaults:
   workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
   rebaseline: no                         # ask | yes | no (pr-test.sh): remove the stacks and deploy baseline fresh before testing the PR
   baseline: main                         # branch, tag or commit with the current production code (used by rebaseline)
+  stack_tags:                            # tags on every stack the harness deploys (and the test workload stack)
+    - auto-delete: "no"                  # quote values: an unquoted no is a YAML boolean and is refused
 
 profiles:
   # Same as running without a config file, but with an explicit AWS profile: one account is both roles.

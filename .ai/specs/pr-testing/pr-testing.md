@@ -27,6 +27,15 @@ Deploy them once if the change needs CUR 2.0, FOCUS, Cost Optimization Hub or Ca
   `optimization_data` Glue database. Never point the config at an account that holds data someone uses.
 - **Don't run untrusted code with credentials.** A pull request from a fork runs its own templates and
   Lambda code in your accounts. Review it first (pr-review), then test.
+- **Python:** the scripts use one interpreter, chosen by `test/python-env.sh`: `PYTHON` from the
+  environment, else top-level `python:` in `test/test-harness.config.yaml`, else `<repo>/.venv/bin/python`.
+  They stop if it is missing or older than 3.12. Create the venv once from the repo root:
+  `python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt`. The helper also puts wrappers
+  first on `PATH`, so the repo's own scripts that call `python3` and `pip3` (the layer builds) get the same
+  interpreter; `pr-test.sh` exports `PYTHON` so the run in its temporary clone uses it too.
+- **Stack tags:** `stack_tags` (in `defaults` or a profile, a list of `- key: "value"` or one mapping) is added
+  to every stack the harness deploys and to the test workload stack; CloudFormation propagates stack tags to
+  the resources. Quote the values: an unquoted `no` is a YAML boolean and the loader refuses it.
 - **Credentials:** every profile in the config must work; `test_harness_config.py` checks each account id
   before anything changes and stops on a mismatch.
 - **Region:** set `region` in the config. It sets both `AWS_REGION` and `AWS_DEFAULT_REGION`; the AWS CLI

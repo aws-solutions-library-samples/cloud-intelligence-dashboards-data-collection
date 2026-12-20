@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CID test workload, network part (nested stack of cid-test-workload.yaml). One VPC with two private subnets,
   no internet gateway and no NAT gateway, a security group with no inbound rules, the DB and cache subnet
-  groups when the parent needs them, and (ECS only) the S3 gateway and ECR interface endpoints Fargate needs
+  groups when the parent needs them, two WorkSpaces subnets in a secondary CIDR (WorkSpaces only), and (ECS only) the S3 gateway and ECR interface endpoints Fargate needs
   to pull its image. Nothing in this VPC has a public IP or a route to the internet (VPC Block Public Access
   safe). Created only when a module that needs a VPC is on.
   DRAFT: not deployed end to end.
@@ -13,18 +13,30 @@ Parameters:
     Description: Prefix for named resources, passed from the parent.
     AllowedPattern: '^[a-z][a-z0-9-]{1,14}-$'
   VpcCidr: {Type: String, Default: 10.250.0.0/24}
-  CreateDbSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: RDS or Aurora is on}
+  CreateDbSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: 'RDS, Aurora or DocumentDB is on'}
   CreateCacheSubnetGroup: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: ElastiCache is on}
   CreateEcrEndpoints:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: ECS is on. Adds the S3 gateway endpoint (free) and the ecr.api and ecr.dkr interface endpoints (about 15 USD a month, one AZ).
+  CreateWorkSpacesSubnets: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: WorkSpaces is on}
+  WorkSpacesCidr:
+    Type: String
+    Default: 10.250.1.0/24
+    Description: Secondary VPC CIDR for the two WorkSpaces subnets (WorkSpaces runs only in some AZs, so they cannot reuse subnets A and B).
+  WorkSpacesAzIds:
+    Type: CommaDelimitedList
+    Default: use1-az4,use1-az6
+    Description: >-
+      Two AZ IDs where WorkSpaces Personal is available in this Region (us-east-1: use1-az2, use1-az4, use1-az6).
+      See https://docs.aws.amazon.com/workspaces/latest/adminguide/azs-workspaces.html
 
 Conditions:
   MakeDbSubnetGroup: !Equals [!Ref CreateDbSubnetGroup, 'true']
   MakeCacheSubnetGroup: !Equals [!Ref CreateCacheSubnetGroup, 'true']
   MakeEcrEndpoints: !Equals [!Ref CreateEcrEndpoints, 'true']
+  MakeWorkSpacesSubnets: !Equals [!Ref CreateWorkSpacesSubnets, 'true']
 
 Outputs:
   VpcId: {Value: !Ref Vpc}
@@ -35,6 +47,7 @@ Outputs:
   SecurityGroupId: {Value: !Ref WorkloadSg}
   DbSubnetGroupName: {Condition: MakeDbSubnetGroup, Value: !Ref DbSubnetGroup}
   CacheSubnetGroupName: {Condition: MakeCacheSubnetGroup, Value: !Ref CacheSubnetGroup}
+  WorkSpacesSubnetIds: {Condition: MakeWorkSpacesSubnets, Value: !Join [',', [!Ref WorkSpacesSubnetA, !Ref WorkSpacesSubnetB]]}
 
 Resources:
   # ---------------------------------------------------------------- network
@@ -156,3 +169,44 @@ Resources:
     Properties:
       Description: CID test
       SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+
+  # ---------------------------------------------------------------- inventory + workspaces-metrics: WorkSpaces
+  # Private like the rest of the VPC: the WorkSpace is never logged in to, it only has to exist.
+  WorkSpacesCidrBlock:
+    Type: AWS::EC2::VPCCidrBlock
+    Condition: MakeWorkSpacesSubnets
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref WorkSpacesCidr
+
+  WorkSpacesSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: MakeWorkSpacesSubnets
+    DependsOn: WorkSpacesCidrBlock
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: !Select [0, !Ref WorkSpacesAzIds]
+      CidrBlock: !Select [0, !Cidr [!Ref WorkSpacesCidr, 2, 6]]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}workspaces-a'}]
+
+  WorkSpacesSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: MakeWorkSpacesSubnets
+    DependsOn: WorkSpacesCidrBlock
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: !Select [1, !Ref WorkSpacesAzIds]
+      CidrBlock: !Select [1, !Cidr [!Ref WorkSpacesCidr, 2, 6]]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub '${ResourcePrefix}workspaces-b'}]
+
+  RouteAssocWorkSpacesA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: MakeWorkSpacesSubnets
+    Properties: {SubnetId: !Ref WorkSpacesSubnetA, RouteTableId: !Ref RouteTable}
+
+  RouteAssocWorkSpacesB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: MakeWorkSpacesSubnets
+    Properties: {SubnetId: !Ref WorkSpacesSubnetB, RouteTableId: !Ref RouteTable}

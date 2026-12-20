@@ -6,7 +6,7 @@ Metadata:
       ignore_checks: [W1030]
 Description: >-
   CID test workload, compute part (nested stack of cid-test-workload.yaml). The resources that stay
-  deployed between weekly windows (EC2 instance and volume, RDS, Aurora, ECS, a small Lambda) and the
+  deployed between weekly windows (EC2 instance and volume, RDS, Aurora, DocumentDB, ECS, a small Lambda) and the
   EventBridge Scheduler schedules that start and stop them. The parent decides what is on and passes
   resolved true/false flags; the manager Lambda in the parent reads the ids from the outputs.
   DRAFT: not deployed end to end.
@@ -15,6 +15,7 @@ Parameters:
   EnableEc2: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   EnableRds: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   EnableAurora: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableDocDb: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   EnableEcs: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   EnableLambdaInventory: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   KeepEc2Running: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
@@ -48,6 +49,7 @@ Conditions:
   ModEc2: !Equals [!Ref EnableEc2, 'true']
   ModRds: !Equals [!Ref EnableRds, 'true']
   ModAurora: !Equals [!Ref EnableAurora, 'true']
+  ModDocDb: !Equals [!Ref EnableDocDb, 'true']
   ModEcs: !Equals [!Ref EnableEcs, 'true']
   ModLambda: !Equals [!Ref EnableLambdaInventory, 'true']
   StopEc2: !And [!Condition ModEc2, !Equals [!Ref KeepEc2Running, 'false']]
@@ -59,6 +61,7 @@ Outputs:
   VolumeId: {Condition: ModEc2, Value: !Ref DataVolume}
   DbInstanceId: {Condition: ModRds, Value: !Ref DbInstance}
   AuroraClusterId: {Condition: ModAurora, Value: !Ref AuroraCluster}
+  DocDbClusterId: {Condition: ModDocDb, Value: !Ref DocDbCluster}
   EcsClusterName: {Condition: ModEcs, Value: !Ref EcsCluster}
   EcsServiceName: {Condition: ModEcs, Value: !GetAtt EcsService.Name}
   EcrCachePrefix: {Condition: ModEcs, Value: !Sub '${ResourcePrefix}ecr-public'}
@@ -170,6 +173,40 @@ Resources:
       DBClusterIdentifier: !Ref AuroraCluster
       DBInstanceClass: db.serverless
       PubliclyAccessible: false
+
+  # ---------------------------------------------------------------- inventory (DocumentDB instances)
+  # Instance-based cluster with one serverless instance: the inventory collector lists DocumentDB
+  # instances (elastic clusters are a different API). Serverless at 0.5 DCU is the cheapest instance.
+  # Not tagged cid-test-backup, so AWS Backup leaves it alone.
+  DocDbCluster:
+    Type: AWS::DocDB::DBCluster
+    Condition: ModDocDb
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      EngineVersion: '5.0.0'
+      MasterUsername: cidadmin
+      ManageMasterUserPassword: true
+      StorageEncrypted: true
+      DBSubnetGroupName: !Ref DbSubnetGroupName
+      VpcSecurityGroupIds: [!Ref SecurityGroupId]
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      ServerlessV2ScalingConfiguration: {MinCapacity: 0.5, MaxCapacity: 1}
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  DocDbInstance:
+    Type: AWS::DocDB::DBInstance
+    Condition: ModDocDb
+    DeletionPolicy: Delete
+    Properties:
+      DBClusterIdentifier: !Ref DocDbCluster
+      DBInstanceClass: db.serverless
 
   # ---------------------------------------------------------------- ecs-chargeback
   EcsCluster:
@@ -302,7 +339,7 @@ Resources:
             Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt TestFunction.Arn}]
 
   # ================================================================ instance scheduling
-  # EventBridge Scheduler universal targets call the service APIs directly, so EC2, RDS, Aurora and ECS
+  # EventBridge Scheduler universal targets call the service APIs directly, so EC2, RDS, Aurora, DocumentDB and ECS
   # start and stop on a schedule with no Lambda. The Schedule tag on the resources matches the tag
   # AWS Instance Scheduler on AWS reads, so that solution can replace these later without retagging.
   InstanceSchedulerRole:
@@ -434,6 +471,45 @@ Resources:
         Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBCluster
         RoleArn: !GetAtt InstanceSchedulerRole.Arn
         Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
+
+  DocDbStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-start'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:startDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
+
+  DocDbStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-stop'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
+
+  DocDbStopRetrySchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-stop-retry'
+      ScheduleExpression: !Ref DownRetrySchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
 
   EcsUpSchedule:
     Type: AWS::Scheduler::Schedule

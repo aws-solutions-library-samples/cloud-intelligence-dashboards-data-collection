@@ -218,7 +218,8 @@ def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dic
     options = dict(
         StackName=stack_name,
         Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM', 'CAPABILITY_AUTO_EXPAND'],
-        Tags=[ {'Key': 'branch', 'Value': 'branch'},],
+        # stack_tags from test-harness.config.yaml; CloudFormation propagates stack tags to the resources.
+        Tags=[{'Key': 'branch', 'Value': 'branch'}] + [t for t in cfg.STACK_TAGS if t['Key'] != 'branch'],
         NotificationARNs=[],
         TemplateURL=url,
         Parameters=parameters,

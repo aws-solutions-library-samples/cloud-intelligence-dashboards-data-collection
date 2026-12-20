@@ -49,6 +49,7 @@ DEFAULTS = {
     'workload_preset': 'all',
     'baseline': None,          # name of the baseline branch, tag or commit; used only when rebaseline is on
     'rebaseline': 'no',        # no: test the PR over whatever is deployed, as before
+    'stack_tags': None,        # extra tags on every stack the harness deploys: list of {key: value} or one mapping
 }
 # Accepted spellings, compared case-insensitively. YAML may also hand over a bool (yes/no/true/false/on/off) or 0/1.
 TEARDOWN_ALIASES = {
@@ -69,6 +70,29 @@ def _teardown_choice(key, raw):
 PROFILE_KEYS = set(DEFAULTS) | {'description', 'data_collection', 'management'}
 
 
+def _stack_tags(raw):
+    """Resolve stack_tags to CloudFormation [{'Key': k, 'Value': v}]. Accepts a mapping ({a: '1', b: '2'}) or a
+    list of one-entry mappings (- a: '1'). Values must be strings or numbers: an unquoted yes/no is a YAML bool
+    and is refused rather than guessed."""
+    if raw in (None, '', []):
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    tags = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise SystemExit(f'{CONFIG_FILE.name}: stack_tags entries must be mappings like "- auto-delete: \'no\'", not {item!r}')
+        for key, value in item.items():
+            if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                raise SystemExit(f'{CONFIG_FILE.name}: stack_tags {key!r} value {value!r} must be a quoted string, e.g. {key}: "no"')
+            key, value = str(key), str(value)
+            if not 1 <= len(key) <= 128 or len(value) > 256 or key.lower().startswith('aws:'):
+                raise SystemExit(f'{CONFIG_FILE.name}: stack_tags {key!r}: keys are 1-128 characters and cannot start with aws:, values at most 256')
+            tags[key] = value
+    if len(tags) > 49:  # CloudFormation allows 50 stack tags; the harness adds its own branch tag
+        raise SystemExit(f'{CONFIG_FILE.name}: stack_tags has {len(tags)} tags, at most 49 are allowed')
+    return [{'Key': k, 'Value': v} for k, v in tags.items()]
+
+
 def _load():
     """Return the settings of the active profile, or the defaults when there is no config file."""
     settings = dict(DEFAULTS, profile=None, data_collection={}, management=[])
@@ -84,7 +108,8 @@ def _load():
     for where, block, allowed in (('defaults', cfg.get('defaults') or {}, set(DEFAULTS)), (f'profile {name}', profile, PROFILE_KEYS)):
         unknown = set(block) - allowed
         if unknown:
-            raise SystemExit(f'{CONFIG_FILE.name}: unknown key(s) {sorted(unknown)} in {where}. Allowed: {sorted(allowed)}')
+            hint = ' (python: is a top-level key, next to active_profile)' if 'python' in unknown else ''
+            raise SystemExit(f'{CONFIG_FILE.name}: unknown key(s) {sorted(unknown)} in {where}{hint}. Allowed: {sorted(allowed)}')
     settings.update(cfg.get('defaults') or {})
     settings.update({k: v for k, v in profile.items() if k in DEFAULTS})
     settings['profile'] = name
@@ -96,6 +121,7 @@ def _load():
             raise SystemExit(f'{CONFIG_FILE.name}: every management entry needs an aws_profile ({m})')
     for key in ('teardown_before', 'teardown_after', 'rebaseline'):
         settings[key] = _teardown_choice(key, settings[key])
+    settings['stack_tags'] = _stack_tags(settings['stack_tags'])
     if settings['baseline'] is not None:
         settings['baseline'] = str(settings['baseline']).strip() or None
     if settings['rebaseline'] != 'no' and not settings['baseline']:
@@ -129,6 +155,7 @@ TEARDOWN_BEFORE = SETTINGS['teardown_before']  # 'yes' | 'no' | 'ask', already r
 TEARDOWN_AFTER = SETTINGS['teardown_after']    # the --no-teardown option still skips it
 BASELINE = SETTINGS['baseline']
 REBASELINE = SETTINGS['rebaseline']  # 'yes' | 'no' | 'ask', already resolved
+STACK_TAGS = SETTINGS['stack_tags'] if CONFIG_FILE.exists() else []  # [{'Key', 'Value'}], already validated
 
 
 def teardown(when):
@@ -198,6 +225,10 @@ if __name__ == '__main__':
         if SETTINGS['workload_stack']:
             lines.append(f'WORKLOAD_STACK={q(SETTINGS["workload_stack"])}')
             lines.append(f'WORKLOAD_PRESET={q(SETTINGS["workload_preset"])}')
+        if STACK_TAGS:
+            # For the AWS CLI: --tags $STACK_TAGS (unquoted: one Key=...,Value=... word per tag)
+            cli_tags = ' '.join(f"Key={t['Key']},Value={t['Value']}" for t in STACK_TAGS)
+            lines.append(f'STACK_TAGS={q(cli_tags)}')
         if REBASELINE != 'no':
             lines.append(f'BASELINE={q(BASELINE)}')
             lines.append(f'REBASELINE={q(REBASELINE)}')

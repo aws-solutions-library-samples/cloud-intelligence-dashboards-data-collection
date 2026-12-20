@@ -44,7 +44,9 @@ def s3client():
 
 @pytest.fixture(scope='session')
 def compute_optimizer():
-    return boto3.client('compute-optimizer')
+    # The Compute Optimizer module starts its export jobs in the management (payer) account, so look there.
+    # With no management entries in the config, the data collection account is the management account.
+    return cfg.session_for(cfg.MANAGEMENT[0]).client('compute-optimizer') if cfg.MANAGEMENT else boto3.client('compute-optimizer')
 
 
 @pytest.fixture(scope='session')

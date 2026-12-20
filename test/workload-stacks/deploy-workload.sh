@@ -4,7 +4,7 @@
 #   test/workload-stacks/deploy-workload.sh [ParameterKey=Name,ParameterValue=Value ...]
 #
 # Uses test/test-harness.config.yaml for the AWS profile and region of the data collection account,
-# workload_stack (stack name, default cid-workloads-for-testing) and workload_preset (default all).
+# workload_stack (stack name, default cid-workloads-for-testing), workload_preset (default all) and stack_tags.
 # Templates go to s3://cid-<account>-test/workload-stacks/, the bucket run-test-from-scratch.sh uses,
 # which is created (private) if it does not exist. Extra arguments are passed as stack parameters.
 # shellcheck disable=SC2086
@@ -13,7 +13,9 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 WORKLOAD_STACK=""
 WORKLOAD_PRESET="all"
-harness_cfg=$(cd "$here/.." && python3 test_harness_config.py) || exit 1
+STACK_TAGS=""
+. "$here/../python-env.sh" || exit 1
+harness_cfg=$(cd "$here/.." && "$PYTHON" test_harness_config.py) || exit 1
 eval "$harness_cfg"
 stack=${WORKLOAD_STACK:-cid-workloads-for-testing}
 account_id=$(aws sts get-caller-identity --query Account --output text) || exit 1
@@ -51,7 +53,7 @@ fi
 
 echo "$action $stack in account $account_id, $region"
 out=$(aws cloudformation $action-stack --stack-name "$stack" --template-url "$base/cid-test-workload.yaml" \
-    --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --parameters "${params[@]}" 2>&1)
+    --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --parameters "${params[@]}" ${STACK_TAGS:+--tags $STACK_TAGS} 2>&1)
 if [ $? -ne 0 ]; then
     if [[ "$out" == *"No updates are to be performed"* ]]; then echo "No changes"; exit 0; fi
     echo "$out"; exit 1

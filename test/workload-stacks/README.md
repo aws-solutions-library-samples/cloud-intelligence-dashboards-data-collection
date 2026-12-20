@@ -8,7 +8,7 @@ and the dashboards have real data in a test account.
 |---|---|
 | `cid-test-workload.yaml` | Parent stack: parameters, backup, budget, Resilience Hub, the manager Lambda and its schedules, the setup and teardown custom resources. Launch this one |
 | `network.yaml` | Nested stack, created when a module needs a VPC: VPC, two private subnets (no internet gateway), security group, DB and cache subnet groups, ECR and S3 endpoints when ECS is on |
-| `compute.yaml` | Nested stack, created when EC2, RDS, Aurora, ECS or the inventory Lambda is on: those resources and the schedules that start and stop them |
+| `compute.yaml` | Nested stack, created when EC2, RDS, Aurora, DocumentDB, ECS or the inventory Lambda is on: those resources and the schedules that start and stop them |
 | `ai-workload.yaml` | Nested stack, created only when Bedrock or Kiro is on: Bedrock usage generator, Bedrock log bucket and invocation logging, Kiro source bucket and synthetic reports |
 
 Deploy it in a test account (the data collection account or a linked account), not in a payer you
@@ -48,14 +48,16 @@ aws cloudformation create-stack --stack-name cid-workloads-for-testing \
 | `EnableEc2` | inventory (EC2, EBS, ENI, snapshot, AMI), compute-optimizer | t4g.nano instance, 1 GiB gp3 volume; the manager adds one EBS snapshot and an AMI from it | Instance stopped outside the weekly window; volume, snapshot and AMI persist |
 | `EnableRds` | inventory (RDS), rds-usage | RDS MySQL db.t4g.micro, 20 GiB, single-AZ, not public; one manual snapshot per week, last 2 kept | Stopped outside the window |
 | `EnableAurora` | inventory (RDS clusters), rds-usage | Aurora MySQL Serverless v2 cluster, 0.5 to `AuroraMaxCapacity` ACU | Stopped outside the window |
+| `EnableDocDb` | inventory (DocumentDB instances) | DocumentDB 5.0 instance-based cluster with one `db.serverless` instance, 0.5 to 1 DCU (about $0.04/hour at 0.5 DCU) | Stopped outside the window. Not in the backup selection |
 | `EnableEcs` | ecs-chargeback | ECS cluster, Fargate service (0.25 vCPU, 512 MiB) | Service at 0 tasks outside the window |
 | `EnableLambdaInventory` | inventory (Lambda) | One 128 MB Lambda invoked weekly | Persistent, idle |
 | `EnableBackup` | backup | Backup vault, weekly plan, tag-based selection of the EC2/RDS/Aurora resources above | Recovery points deleted after 7 days |
 | `EnableBudgets` | budgets | One monthly cost budget (25 USD) | Persistent, no charge |
 | `EnableOpenSearch` | inventory (OpenSearch) | One t3.small.search domain, 10 GiB gp3 | Created at the start of the window, deleted at the end |
-| `EnableElastiCache` | inventory (ElastiCache) | One cache.t4g.micro Valkey node | Created and deleted each window |
+| `EnableElastiCache` | inventory (ElastiCache) | One cache.t4g.micro Valkey node (a one-node replication group: `CreateCacheCluster` does not accept Valkey) | Created and deleted each window |
 | `EnableEks` | inventory (EKS) | EKS cluster, no nodes | Created and deleted each window |
 | `EnableTransitGateway` | transit-gateway | Transit Gateway and one VPC attachment | Created and deleted each window |
+| `EnableWorkSpaces` | inventory (WorkSpaces), workspaces-metrics | **Not included in `Preset=all`; set it to `true` explicitly. Experimental: on 2026-12-17 the WorkSpace went to state ERROR during provisioning in this private VPC (likely no internet route), and the stack update rolled back.** One Value Rocky 8 WorkSpace (80 GB root, 10 GB user) in AutoStop mode, assigned to an IAM Identity Center user in an account instance of Identity Center (Simple AD is closed to new customers); two private subnets in a secondary CIDR in WorkSpaces AZs (`WorkSpacesAzIds`). About 7.25 USD a month plus 0.18 USD per running hour | Started at the start of the window, stops itself after 60 minutes |
 | `EnableResilienceHub` | resilience-hub | Resilience Hub app over the EC2 and RDS resources, one assessment per week | Persistent. Needs EC2 and RDS on |
 | `EnableBedrockGenerator` | bedrock, Bedrock cost and usage | See [AI nested stack](#ai-nested-stack-ai-workloadyaml) | Persistent, calls on schedules |
 | `EnableKiroSynthetic` | kiro-user-activity | See [AI nested stack](#ai-nested-stack-ai-workloadyaml) | Persistent, writes daily |
@@ -73,10 +75,10 @@ Always created, whatever the preset:
 
 ### Network nested stack (`network.yaml`)
 
-Created when EC2, RDS, Aurora, ECS, ElastiCache, EKS or Transit Gateway is on. One VPC in `VpcCidr` with two
+Created when EC2, RDS, Aurora, DocumentDB, ECS, ElastiCache, EKS or Transit Gateway is on. One VPC in `VpcCidr` with two
 private subnets, no internet gateway, no NAT gateway and a security group with no inbound rules. Nothing in the
 VPC gets a public IP or a route to the internet, so VPC Block Public Access (ingress or bidirectional) has
-nothing to block. It adds the DB subnet group when RDS or Aurora is on, and the cache subnet group when
+nothing to block. It adds the DB subnet group when RDS, Aurora or DocumentDB is on, and the cache subnet group when
 ElastiCache is on. When ECS is on it also adds what Fargate needs to pull its image privately: an S3 gateway
 endpoint limited to the ECR layer bucket (free) and `ecr.api` and `ecr.dkr` interface endpoints in subnet A
 only (about 15 USD a month together), reachable only from the workload security group. The image itself comes
@@ -88,8 +90,8 @@ window-only resources (OpenSearch, ElastiCache, EKS, Transit Gateway attachment)
 
 ### Compute nested stack (`compute.yaml`)
 
-Created when EC2, RDS, Aurora, ECS or the inventory Lambda is on. Holds the persistent resources from those
-rows of the table above, and the **EventBridge Scheduler schedules** that start and stop EC2, RDS, Aurora and
+Created when EC2, RDS, Aurora, DocumentDB, ECS or the inventory Lambda is on. Holds the persistent resources from those
+rows of the table above, and the **EventBridge Scheduler schedules** that start and stop EC2, RDS, Aurora, DocumentDB and
 ECS directly, as "instance scheduling" (universal targets, no Lambda involved). The parent passes resolved
 `true`/`false` flags, so `Preset` is decided once, in the parent. Its outputs (instance, volume, DB, cluster
 and ECS ids) go to the manager Lambda. The Resilience Hub app maps this stack, because it holds the EC2 and
@@ -146,7 +148,7 @@ RDS instances.
 | Parameter | Default | What runs |
 |---|---|---|
 | `ScheduleTimezone` | `UTC` | Time zone for all schedules below |
-| `UpSchedule` | `cron(0 6 ? * MON *)` | Start EC2, RDS, Aurora, ECS; create the window-only resources; snapshots; assessment; support case |
+| `UpSchedule` | `cron(0 6 ? * MON *)` | Start EC2, RDS, Aurora, DocumentDB, ECS; create the window-only resources; snapshots; assessment; support case |
 | `UpRetrySchedule` | `cron(20 6 ? * MON *)` | Second pass for steps that need the first to finish (Transit Gateway attachment, RDS snapshot) |
 | `BackupSchedule` | `cron(30 6 ? * MON *)` | AWS Backup job. Must fall inside the window |
 | `DownSchedule` | `cron(0 9 ? * MON *)` | Stop everything, delete the window-only resources |
@@ -162,7 +164,8 @@ generator schedules are fixed in `ai-workload.yaml`.
 | `ResourcePrefix` | `cid-test-` | Prefix for named resources (not the two source buckets) |
 | `ShortName` | `cidtest` | Name of the OpenSearch domain, ElastiCache cluster and EKS cluster |
 | `VpcCidr` | `10.250.0.0/24` | VPC range |
-| `LatestAmiId` | AL2023 arm64 SSM parameter | AMI of the EC2 instance |
+| `LatestAmiId` | AL2023 arm64 SSM parameter | AMI of the EC2 instance. The public parameter re-resolves on every stack update, so a new AL2023 release replaces the instance and the update fails on the data volume attachment. After the first deploy, pin it: `aws ssm put-parameter --name /cid-test/ec2-ami-id --type String --data-type aws:ec2:image --value <current ImageId>` and pass `ParameterKey=LatestAmiId,ParameterValue=/cid-test/ec2-ami-id` |
+| (stack tags) | `stack_tags` from the harness config | `deploy-workload.sh` passes them as `--tags`. Changing them updates every taggable resource, and RDS refuses to modify a stopped DB instance, Aurora cluster or DocumentDB cluster, so the update rolls back (and the rollback can fail too, leaving `UPDATE_ROLLBACK_FAILED`). Start the RDS instance and the Aurora and DocumentDB clusters before a deploy that changes tags, stop them afterwards |
 | `InfraDivision` / `InfraApplication` / `InfraEnv` | `platform` / `cid-data-collection-test` / `test` | Cost allocation tags on the non-Bedrock resources |
 | `InstanceSchedulerTag` | `cid-test-weekly` | Value of the `Schedule` tag on EC2 and RDS, so AWS Instance Scheduler could take over later |
 
@@ -193,10 +196,10 @@ generator schedules are fixed in `ai-workload.yaml`.
 
 - **Only what you turn on.** `Preset=custom` with only the modules being tested. The VPC is created only
   if a module needs it.
-- **Smallest sizes.** t4g.nano, db.t4g.micro single-AZ, Aurora Serverless v2 at 0.5 ACU minimum, a single
+- **Smallest sizes.** t4g.nano, db.t4g.micro single-AZ, Aurora Serverless v2 at 0.5 ACU minimum, DocumentDB serverless at 0.5 DCU, a single
   Fargate task of 0.25 vCPU, cache.t4g.micro, t3.small.search with 10 GiB, a 1 GiB volume. All sizes are parameters.
 - **A 3-hour weekly window.** Data collection needs resources to exist when it runs, and billing needs
-  them to run for a while, not all week. EC2, RDS, Aurora and ECS run Monday 06:00 to 09:00 UTC and
+  them to run for a while, not all week. EC2, RDS, Aurora, DocumentDB and ECS run Monday 06:00 to 09:00 UTC and
   are stopped (or scaled to 0) the rest of the week.
 - **Create and delete what cannot be stopped.** OpenSearch, ElastiCache, EKS and Transit Gateway bill by
   the hour and cannot be paused, so the manager creates them at the start of the window and deletes them
@@ -217,8 +220,8 @@ generator schedules are fixed in `ai-workload.yaml`.
 The template description estimates "a few dollars per month" persistent cost plus "roughly one dollar"
 per weekly window. That estimate has not been checked against current pricing. Price your module
 selection with the AWS Pricing Calculator before leaving the stack running. Resilience Hub bills per
-application per month, and a stopped RDS or Aurora instance still bills for storage.
+application per month, and a stopped RDS, Aurora or DocumentDB instance still bills for storage.
 
-What still costs money outside the window: EBS volume, snapshots and AMI; RDS and Aurora storage and
+What still costs money outside the window: EBS volume, snapshots and AMI; RDS, Aurora and DocumentDB storage and
 their snapshots; the Bedrock generator calls (every day, not only in the window); S3 storage for the two
 source buckets; Resilience Hub if on; EC2 if `KeepEc2Running=true`.

@@ -108,7 +108,8 @@ fi
 WORKLOAD_STACK=""
 BASELINE=""
 REBASELINE=""
-harness_cfg=$(cd "$repo/test" && python3 test_harness_config.py) || exit 1
+. "$(dirname "$0")/python-env.sh" || exit 1
+harness_cfg=$(cd "$repo/test" && "$PYTHON" test_harness_config.py) || exit 1
 eval "$harness_cfg"
 if [ -n "$WORKLOAD_STACK" ]; then
     status=$(aws cloudformation describe-stacks --stack-name "$WORKLOAD_STACK" --query 'Stacks[0].StackStatus' --output text 2>/dev/null)
@@ -149,12 +150,12 @@ if [ "$REBASELINE" = yes ]; then
     echo "Baseline $BASELINE ($base_commit) in $base_worktree: removing the test stacks, then deploying it fresh"
     (
         cd "$base_worktree" || exit 1
-        python3 test/baseline.py teardown && ./test/run-test-from-scratch.sh --deploy-only
+        "$PYTHON" test/baseline.py teardown && ./test/run-test-from-scratch.sh --deploy-only
     ) 2>&1 | tee "$results/baseline.log"
     if [ "${PIPESTATUS[0]}" -ne 0 ]; then
         echo "baseline: FAILED" >> "$results/run-info.txt"
         echo "Baseline $BASELINE did not deploy; the PR test was not run. See $results/baseline.log"
-        (cd "$repo/test" && python3 collect_results.py "$results" --since "$since")
+        (cd "$repo/test" && "$PYTHON" collect_results.py "$results" --since "$since")
         exit 1
     fi
     echo "baseline: deployed" >> "$results/run-info.txt"
@@ -162,7 +163,7 @@ if [ "$REBASELINE" = yes ]; then
 fi
 # The PR run's config: no baseline/rebaseline keys (older loaders reject them); after a rebaseline, no teardown first.
 if [ -f "$repo/test/test-harness.config.yaml" ]; then
-    (cd "$repo/test" && python3 test_harness_config.py --write-run-config "$worktree/test/test-harness.config.yaml" $rebaselined) || exit 1
+    (cd "$repo/test" && "$PYTHON" test_harness_config.py --write-run-config "$worktree/test/test-harness.config.yaml" $rebaselined) || exit 1
 fi
 
 # 5. run
@@ -171,7 +172,7 @@ fi
 echo "finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$results/run-info.txt"
 
 # 6. summary
-(cd "$repo/test" && python3 collect_results.py "$results" --since "$since")
+(cd "$repo/test" && "$PYTHON" collect_results.py "$results" --since "$since")
 rc=$?
 echo
 cat "$results/summary.md"
