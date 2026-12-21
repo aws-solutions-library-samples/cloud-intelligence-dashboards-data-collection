@@ -324,12 +324,15 @@ Resources:
           # Output CSV columns (order matters). account_id and region are NOT here:
           # they are Glue partition keys derived from the S3 path, so keeping them
           # out of the file body avoids duplicating the partition value in the data.
+          # New columns go on the END of this list. The Glue table reads the output
+          # with OpenCSVSerde, which maps by position, so inserting a column anywhere
+          # earlier would shift every column in every partition already written.
           BASE_COLUMNS = [
               'date', 'userid', 'client_type', 'chat_conversations',
               'credits_used', 'overage_cap', 'overage_credits_used',
               'overage_enabled', 'profileid', 'subscription_tier',
               'total_messages', 'new_user', 'user_email',
-              'model_name', 'model_messages'
+              'model_name', 'model_messages', 'usage_limit'
           ]
 
           # Per-user/day aggregate fields. The Kiro report has ONE row per user per
@@ -383,6 +386,14 @@ Resources:
                       'total_messages': row.get('Total_Messages', ''),
                       'new_user': row.get('New_User', ''),
                       'user_email': row.get('User_Email', ''),
+                      # The user's credit limit for the day. For a subscription tier
+                      # this is the tier's monthly allowance; inside a credit pool it
+                      # is the per-user cap an administrator set, or 999999 when no
+                      # individual cap exists. It describes the user, not a model, so
+                      # it repeats on every model row and is NOT in
+                      # USER_DAY_AGGREGATE_ZEROS - zeroing it would make a licence
+                      # look unlimited on its second model onwards.
+                      'usage_limit': row.get('Usage_Limit', ''),
                   }
 
                   # Only models the user actually used that day (non-zero counts).
@@ -699,6 +710,12 @@ Resources:
             - Name: model_name
               Type: string
             - Name: model_messages
+              Type: string
+            # OpenCSVSerde maps by position, so this must stay last and any future
+            # column must be appended after it. Partitions written before this
+            # column existed simply have no 16th field and read as NULL, which is
+            # why the dashboard keeps a fallback for rows that predate it.
+            - Name: usage_limit
               Type: string
 
   AnalyticsExecutor:
