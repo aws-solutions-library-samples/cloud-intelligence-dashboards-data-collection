@@ -18,12 +18,13 @@
 #   4. If the active profile sets rebaseline (yes, or ask and you answer y): check the baseline ref (e.g. main)
 #      out into a second worktree, with this checkout's test/ harness copied over it; remove the existing test
 #      stacks; deploy the baseline templates fresh. Stop here if any stack does not complete (baseline.log).
-#   5. Run test/run-test-from-scratch.sh in the worktree; pytest writes junit.xml. After a rebaseline this is an
+#   5. Run the profile's pre_test_lambda (if set), then test/run-test-from-scratch.sh in the worktree, then the
+#      post_test_lambda (also when the run fails or is interrupted). pytest writes junit.xml. After a rebaseline this is an
 #      update of the baseline stacks (the run's config copy has teardown_before: no).
 #   6. Write test/results/<profile>-<time>/summary.md: test results and CloudFormation failures (read-only).
 #      <profile> is the config's active_profile (no-config without the file); the ref is in run-info.txt.
 #
-# Exit code: 0 when every test passed and no stack failed, 1 otherwise.
+# Exit code: 0 when every test passed, no stack failed and the post_test_lambda succeeded, 1 otherwise.
 # shellcheck disable=SC2155
 
 set -u
@@ -71,7 +72,16 @@ else
 fi
 git -C "$repo" worktree add --quiet --detach "$worktree" "$commit" || exit 1
 base_worktree=""
+post_due=""
+post_failed=""
+post_test() {   # once: after the run, or from cleanup when the script stops early
+    [ -n "$post_due" ] || return 0
+    post_due=""
+    "$PYTHON" "$repo/test/hooks.py" post 2>&1 | tee "$results/post-test.log"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || { post_failed=yes; echo "ERROR: post-test Lambda failed; test resources may still be running"; }
+}
 cleanup() {
+    post_test
     for wt in "$worktree" $base_worktree; do
         if [ "$keep" = no ]; then
             git -C "$repo" worktree remove --force "$wt"
@@ -170,14 +180,21 @@ if [ -f "$repo/test/test-harness.config.yaml" ]; then
     (cd "$repo/test" && "$PYTHON" test_harness_config.py --write-run-config "$worktree/test/test-harness.config.yaml" $rebaselined) || exit 1
 fi
 
-# 5. run
+# 5. run (the test Lambdas run here, not in the worktree: the run config has them removed)
+[ -n "${POST_TEST_LAMBDA:-}" ] && post_due=yes
+if [ -n "${PRE_TEST_LAMBDA:-}" ]; then
+    "$PYTHON" "$repo/test/hooks.py" pre 2>&1 | tee "$results/pre-test.log"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "ERROR: pre-test Lambda failed; the test was not run"; exit 1; }
+fi
 (cd "$worktree" && PYTEST_ADDOPTS="--junitxml=$results/junit.xml -rA ${PYTEST_ADDOPTS:-}" \
     ./test/run-test-from-scratch.sh ${pass_args[@]+"${pass_args[@]}"}) 2>&1 | tee "$results/run.log"
 echo "finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$results/run-info.txt"
+post_test
 
 # 6. summary
 (cd "$repo/test" && "$PYTHON" collect_results.py "$results" --since "$since")
 rc=$?
 echo
 cat "$results/summary.md"
+[ -z "$post_failed" ] || rc=1
 exit $rc

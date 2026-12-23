@@ -22,6 +22,9 @@ defaults:
   workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
   rebaseline: no                         # ask | yes | no (pr-test.sh): remove the stacks and deploy baseline fresh before testing the PR
   baseline: main                         # branch, tag or commit with the current production code (used by rebaseline)
+  # pre_test_lambda / post_test_lambda: Lambda(s) run before and after the test, waited for (not async). The post
+  # one also runs when the test fails. One mapping or a list run in order: function (name or ARN, required),
+  # payload, delay_seconds (wait first), aws_profile (default: data collection), region. See the pr-testing profile.
   stack_tags:                            # tags on every stack the harness deploys (and the test workload stack)
     - auto-delete: "no"                  # quote values: an unquoted no is a YAML boolean and is refused
 
@@ -44,6 +47,13 @@ profiles:
     data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
     management:
       - {aws_profile: example-pr-payer, account_id: '555555555555'}
+    # Test workload manager (test/workload-stacks). The second call finishes what needs the first (Transit Gateway).
+    pre_test_lambda:
+      - {function: cid-test-manager, payload: {phase: up, primary: true}}
+      - {function: cid-test-manager, payload: {phase: up}, delay_seconds: 300}
+    post_test_lambda:
+      - {function: cid-test-manager, payload: {phase: down}}
+      - {function: cid-test-manager, payload: {phase: down}, delay_seconds: 300}
 
   pr-update:
     description: PR environment testing of an update process.

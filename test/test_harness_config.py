@@ -18,6 +18,12 @@ collection account and the management (payer) account(s). Every module is always
       workload_stack: cid-workloads-for-testing   # optional: test workload stack (test/workload-stacks) to check or deploy
       workload_preset: all          # Preset parameter used when deploy-workload.sh creates that stack
       baseline: main                # optional: name of the baseline branch, tag or commit (used by rebaseline)
+      pre_test_lambda:              # optional: Lambda(s) run before the test, e.g. to start test resources
+        function: cid-test-manager  # name or ARN; invoked synchronously (see hooks.py)
+        payload: {phase: up}        # optional event
+      post_test_lambda:             # optional: run after the test, also when it fails or is interrupted
+        function: cid-test-manager
+        payload: {phase: down}
       rebaseline: no                # ask | yes | no, pr-test.sh only: remove the stacks, deploy baseline fresh,
                                     # then test the PR as an update over it (the PR run then skips teardown_before)
     profiles:
@@ -50,7 +56,11 @@ DEFAULTS = {
     'baseline': None,          # name of the baseline branch, tag or commit; used only when rebaseline is on
     'rebaseline': 'no',        # no: test the PR over whatever is deployed, as before
     'stack_tags': None,        # extra tags on every stack the harness deploys: list of {key: value} or one mapping
+    'pre_test_lambda': None,   # None: nothing is invoked before the test
+    'post_test_lambda': None,  # None: nothing is invoked after the test
 }
+HOOK_KEYS = ('pre_test_lambda', 'post_test_lambda')
+HOOK_STEP_KEYS = {'function', 'payload', 'aws_profile', 'region', 'delay_seconds'}
 # Accepted spellings, compared case-insensitively. YAML may also hand over a bool (yes/no/true/false/on/off) or 0/1.
 TEARDOWN_ALIASES = {
     'no': {'n', 'no', 'false', 'f', 'off', '0'},
@@ -68,6 +78,21 @@ def _teardown_choice(key, raw):
     accepted = '; '.join(f'{c}: {", ".join(sorted(s))}' for c, s in TEARDOWN_ALIASES.items())
     raise SystemExit(f'{CONFIG_FILE.name}: {key} {raw!r} is not recognised. Use {accepted} (any case)')
 PROFILE_KEYS = set(DEFAULTS) | {'description', 'data_collection', 'management'}
+
+
+def _hook(key, raw):
+    """Resolve pre_test_lambda / post_test_lambda to a list of steps. Accepts one mapping or a list of them,
+    each with function (required), payload, aws_profile, region and delay_seconds (wait before this step)."""
+    if raw in (None, '', []):
+        return []
+    steps = raw if isinstance(raw, list) else [raw]
+    for step in steps:
+        if not isinstance(step, dict) or not step.get('function') or set(step) - HOOK_STEP_KEYS:
+            raise SystemExit(f'{CONFIG_FILE.name}: {key} needs function, and accepts only {sorted(HOOK_STEP_KEYS)}: {step!r}')
+        delay = step.get('delay_seconds', 0)
+        if not isinstance(delay, int) or delay < 0:
+            raise SystemExit(f'{CONFIG_FILE.name}: {key} delay_seconds must be a whole number of seconds, not {delay!r}')
+    return [dict(step) for step in steps]
 
 
 def _stack_tags(raw):
@@ -122,6 +147,8 @@ def _load():
     for key in ('teardown_before', 'teardown_after', 'rebaseline'):
         settings[key] = _teardown_choice(key, settings[key])
     settings['stack_tags'] = _stack_tags(settings['stack_tags'])
+    for key in HOOK_KEYS:
+        settings[key] = _hook(key, settings[key])
     if settings['baseline'] is not None:
         settings['baseline'] = str(settings['baseline']).strip() or None
     if settings['rebaseline'] != 'no' and not settings['baseline']:
@@ -131,8 +158,8 @@ def _load():
 
 
 def write_run_config(path, rebaselined):
-    """Write the copy of the config pr-test.sh gives the PR run: baseline and rebaseline removed everywhere
-    (older branches reject unknown keys) and, after a rebaseline, teardown_before: no in the active profile,
+    """Write the copy of the config pr-test.sh gives the PR run: baseline, rebaseline and the test Lambdas removed
+    everywhere (older branches reject unknown keys, and pr-test.sh runs the Lambdas itself) and, after a rebaseline, teardown_before: no in the active profile,
     so the PR run updates the baseline stacks instead of removing them. The copy loses comments."""
     import yaml  # pylint: disable=import-outside-toplevel
     cfg = yaml.safe_load(CONFIG_FILE.read_text(encoding='utf-8')) or {}
@@ -140,6 +167,8 @@ def write_run_config(path, rebaselined):
         if isinstance(block, dict):
             block.pop('baseline', None)
             block.pop('rebaseline', None)
+            for key in HOOK_KEYS:
+                block.pop(key, None)
     if rebaselined:
         cfg['profiles'][cfg['active_profile']]['teardown_before'] = 'no'
     Path(path).write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')
@@ -156,6 +185,8 @@ TEARDOWN_AFTER = SETTINGS['teardown_after']    # the --no-teardown option still 
 BASELINE = SETTINGS['baseline']
 REBASELINE = SETTINGS['rebaseline']  # 'yes' | 'no' | 'ask', already resolved
 STACK_TAGS = SETTINGS['stack_tags'] if CONFIG_FILE.exists() else []  # [{'Key', 'Value'}], already validated
+PRE_TEST_LAMBDA = SETTINGS['pre_test_lambda'] or []    # list of steps, see _hook
+POST_TEST_LAMBDA = SETTINGS['post_test_lambda'] or []
 
 
 def teardown(when):
@@ -229,6 +260,10 @@ if __name__ == '__main__':
             # For the AWS CLI: --tags $STACK_TAGS (unquoted: one Key=...,Value=... word per tag)
             cli_tags = ' '.join(f"Key={t['Key']},Value={t['Value']}" for t in STACK_TAGS)
             lines.append(f'STACK_TAGS={q(cli_tags)}')
+        if PRE_TEST_LAMBDA:
+            lines.append('PRE_TEST_LAMBDA=yes')
+        if POST_TEST_LAMBDA:
+            lines.append('POST_TEST_LAMBDA=yes')
         if REBASELINE != 'no':
             lines.append(f'BASELINE={q(BASELINE)}')
             lines.append(f'REBASELINE={q(REBASELINE)}')

@@ -9,11 +9,12 @@ how to read a failure. For reviewing the code itself, see [pr-review.md](../pr-r
 
 | Piece | What it does |
 |---|---|
-| `test/test-harness.config.yaml` | Your accounts: AWS profiles, region, prefixes, management accounts, teardown, workload stack. Gitignored; start from `test/test-harness-example.config.yaml`. Without it, the current credentials' account is used for everything |
+| `test/test-harness.config.yaml` | Your accounts: AWS profiles, region, prefixes, management accounts, teardown, workload stack, pre/post-test Lambdas. Gitignored; start from `test/test-harness-example.config.yaml`. Without it, the current credentials' account is used for everything |
 | `test/workload-stacks/deploy-workload.sh` | Creates or updates the test workload stack, so the modules have resources to collect. Deploy once per account and keep it |
 | `test/pr-test.sh <branch \| pr/<n>>` | Checks the ref out into a temporary worktree, runs the from-scratch test there, writes `test/results/<profile>-<time>/` (active profile, UTC time; the ref is in `run-info.txt`) |
 | `--harness=auto\|own\|this` | Which `test/` runs. `auto` (default): the ref's own when it has `test/test_harness_config.py`, otherwise this checkout's copied over it (refs from before the config-file harness was merged; `test_from_scratch.py` stays the ref's). Use `own` for module PRs, which add their module to `test/utils.py`: `this` replaces that file and warns |
 | `test/run-test-from-scratch.sh` | The test itself: uploads templates, deploys the stacks, triggers collection, checks the Athena tables |
+| `test/hooks.py` | Runs `pre_test_lambda` / `post_test_lambda`, called by `run-test-from-scratch.sh` and `pr-test.sh` |
 | `test/baseline.py` | `teardown` / `deploy` for a `rebaseline` run, called by `pr-test.sh` (`run-test-from-scratch.sh --deploy-only` for the deploy) |
 | `test/collect_results.py` | Writes `summary.md`: test results and CloudFormation failures, including nested stacks. Read-only |
 | `test/diagnose.sh` | Module Lambda and Step Function errors of the last run |
@@ -28,11 +29,22 @@ Deploy them once if the change needs CUR 2.0, FOCUS, Cost Optimization Hub or Ca
 - **Don't run untrusted code with credentials.** A pull request from a fork runs its own templates and
   Lambda code in your accounts. Review it first (pr-review), then test.
 - **Python:** the scripts use one interpreter, chosen by `test/python-env.sh`: `PYTHON` from the
-  environment, else top-level `python:` in `test/test-harness.config.yaml`, else `<repo>/.venv/bin/python`.
-  They stop if it is missing or older than 3.12. Create the venv once from the repo root:
-  `python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt`. The helper also puts wrappers
-  first on `PATH`, so the repo's own scripts that call `python3` and `pip3` (the layer builds) get the same
-  interpreter; `pr-test.sh` exports `PYTHON` so the run in its temporary clone uses it too.
+  environment, else top-level `python:` in `test/test-harness.config.yaml`, else `<repo>/.venv/bin/python` if it
+  has boto3, pytest and PyYAML, else `python3` from `PATH`. An interpreter you name must exist and be 3.12 or
+  later. A venv is recommended: `python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt`.
+  With a chosen interpreter the helper also puts wrappers first on `PATH`, so the repo's own scripts that call
+  `python3` and `pip3` (the layer builds) get the same one; `pr-test.sh` exports `PYTHON` for its temporary clone.
+- **Organizations access:** with management accounts (or a single management account), StackSets trusted access
+  must be on: `aws cloudformation activate-organizations-access`.
+- **Pre/post-test Lambdas (optional):** `pre_test_lambda` runs before the test and `post_test_lambda` after it,
+  including when the test fails or is interrupted (not with `--teardown` or a baseline deploy). Each is one
+  mapping or a list run in order: `function`, `payload`, `delay_seconds`, `aws_profile` (default: data
+  collection), `region`. Calls are synchronous and never retried; a function error stops the run (pre) or makes
+  it exit 1 (post). A function returning does not mean what it started is ready. The workload manager
+  (`cid-test-manager`, payload `{"phase": "up"}` / `{"phase": "down"}`) creates and deletes the window-only
+  resources (OpenSearch, ElastiCache, EKS, Transit Gateway); EC2, RDS, Aurora, DocumentDB and ECS are started and
+  stopped by the workload stack's own schedules, not by the manager. The manager logs individual failures and
+  still succeeds: check its log if a table is empty.
 - **Stack tags:** `stack_tags` (in `defaults` or a profile, a list of `- key: "value"` or one mapping) is added
   to every stack the harness deploys and to the test workload stack; CloudFormation propagates stack tags to
   the resources. Quote the values: an unquoted `no` is a YAML boolean and the loader refuses it.

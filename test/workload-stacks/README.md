@@ -194,6 +194,9 @@ generator schedules are fixed in `ai-workload.yaml`.
 | `ManagerFunctionName` | Run the window now: payload `{"phase":"up","primary":true}`, later `{"phase":"down"}` |
 | `BackupVaultName` | The backup vault |
 
+The test harness can run the manager around a test with `pre_test_lambda` / `post_test_lambda` in
+`test-harness.config.yaml` (see `test-harness-example.config.yaml`).
+
 ## How cost is kept down
 
 - **Only what you turn on.** `Preset=custom` with only the modules being tested. The VPC is created only

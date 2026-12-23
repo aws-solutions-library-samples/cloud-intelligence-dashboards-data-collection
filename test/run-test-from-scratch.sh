@@ -91,5 +91,18 @@ if [ "${1:-}" = "--deploy-only" ]; then
     exit $?
 fi
 
+# pre_test_lambda / post_test_lambda from the config. The post one runs on every exit from here on (failure and
+# Ctrl-C included), so whatever the pre one started is shut down.
+harness_dir=$(cd "$(dirname "$0")" && pwd)
+post_test() {
+    rc=$?
+    "$PYTHON" "$harness_dir/hooks.py" post || { echo "ERROR: post-test Lambda failed; test resources may still be running"; rc=1; }
+    exit $rc
+}
+[ -n "${POST_TEST_LAMBDA:-}" ] && trap post_test EXIT
+if [ -n "${PRE_TEST_LAMBDA:-}" ]; then
+    "$PYTHON" "$harness_dir/hooks.py" pre || { echo "ERROR: pre-test Lambda failed; the test was not run"; exit 1; }
+fi
+
 # run test
 "$PYTHON" "$(dirname "$0")/test_from_scratch.py" "$@"
