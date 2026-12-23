@@ -111,6 +111,28 @@ The `payer_id`, `account_id`, and `region` path segments become **Athena partiti
 | `DatabaseName` | Athena database name | `optimization_data` |
 | `MultiAccountRoleName` | Cross-account IAM role name in member accounts | `Optimization-Data-Multi-Account-Role` |
 
+### Upgrading from v3.14.7 or earlier
+
+If the Data Collection stack is on v3.14.7 or earlier and has the Service Quotas module enabled, delete the two
+Service Quotas Glue tables before updating. Otherwise the update fails with `Table already exists` and rolls back.
+The data in S3 is not affected. Stacks on v3.14.8 or later skip this.
+
+Run in the Data Collection account and region. Replace `CID-DC-` if you use a different resource prefix and
+`optimization_data` if you use a different database.
+
+1. Check that the crawler is not running (expect `READY`):
+   ```bash
+   aws glue get-crawler --name CID-DC-service-quotas-Crawler --query Crawler.State --output text
+   ```
+2. Delete the two tables:
+   ```bash
+   aws glue delete-table --database-name optimization_data --name service_quotas_data
+   aws glue delete-table --database-name optimization_data --name service_quotas_history
+   ```
+3. Update the Data Collection stack right away. If it fails again with `Table already exists`, the crawler recreated a
+   table: repeat step 2 and update again.
+4. Run the collection, or wait for the next scheduled run.
+
 ### IAM Permissions Required in Member Accounts
 The following permissions must be granted in the cross-account role (`deploy-in-linked-account.yaml`):
 - `servicequotas:ListServices`
