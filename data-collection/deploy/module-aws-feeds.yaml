@@ -45,6 +45,11 @@ Parameters:
     Type: String
     Description: "ARNs of KMS Keys for data buckets and/or Glue Catalog. Comma separated list, no spaces. Keep empty if data Buckets and Glue Catalog are not Encrypted with KMS. You can also set it to '*' to grant decrypt permission for all the keys."
     Default: ""
+  BlogSlugs:
+    Type: String
+    Description: "Comma-separated AWS blog names to collect. Each name is the part after /blogs/ in the blog URL, for example big-data for https://aws.amazon.com/blogs/big-data/. Feeds are read from https://aws.amazon.com/blogs/<name>/feed/. Use aws for the AWS News Blog only."
+    AllowedPattern: "^[a-z0-9-]+(,[a-z0-9-]+)*$"
+    Default: "aws,apn,architecture,aws-cloud-financial-management,aws-insights,awsforsap,awsmarketplace,big-data,business-intelligence,compute,contact-center,containers,database,desktop-and-application-streaming,developer,devops,dotnet,enterprise-strategy,gametech,hpc,ibm-redhat,industries,infrastructure-and-automation,infrastructure-sustainability,iot,machine-learning,media,messaging-and-targeting,migration-and-modernization,mobile,modernizing-with-aws,mt,multicloud,networking-and-content-delivery,opensource,physical-ai,publicsector,quantum-computing,robotics,security,smb,social-impact,spatial,startups,storage,supply-chain,training-and-certification,web3"
 
 Conditions:
   NeedDataBucketsKms: !Not [ !Equals [ !Ref DataBucketsKmsKeysArns, "" ] ]
@@ -77,6 +82,20 @@ Resources:
                   - "s3:PutObject"
                 Resource:
                   - !Sub "${DestinationBucketARN}/*"
+              - Effect: "Allow" # the Blog Post Lambda merges new posts into the files it stored before
+                Action:
+                  - "s3:GetObject"
+                Resource:
+                  - !Sub "${DestinationBucketARN}/aws-feeds/aws-feeds-blog-post/*"
+              - Effect: "Allow" # without ListBucket, S3 returns AccessDenied instead of NoSuchKey for a file not written yet
+                Action:
+                  - "s3:ListBucket"
+                Resource:
+                  - !Ref DestinationBucketARN
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - "aws-feeds/aws-feeds-blog-post/*"
         - !If
           - NeedDataBucketsKms
           - PolicyName: "KMS"
@@ -86,6 +105,7 @@ Resources:
                 - Effect: "Allow"
                   Action:
                     - "kms:GenerateDataKey"
+                    - "kms:Decrypt"
                   Resource: !Split [ ',', !Ref DataBucketsKmsKeysArns ]
           - !Ref AWS::NoValue
     Metadata:
@@ -265,122 +285,149 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub '${ResourcePrefix}${CFDataName}-Blog-Post-Lambda'
-      Description: !Sub "Lambda function to retrieve ${CFDataName} Blog Posts"
+      Description: !Sub "Lambda function to retrieve ${CFDataName} Blog Posts from the AWS blogs listed in BlogSlugs"
       Runtime: python3.13
       Architectures: [arm64]
       Code:
         ZipFile: |
+          """Collect AWS blog posts from https://aws.amazon.com/blogs/<slug>/feed/ for every slug in BLOG_SLUGS.
+
+          One file per blog and day (blog_post.jsonl for the AWS News Blog, the file name used before
+          other blogs were collected, and blog_post_<slug>.jsonl for the others). Each run merges new
+          items into the stored file, so posts that drop out of the feed are kept.
+          """
           import os
+          import re
           import json
+          import logging
           import urllib.request
           import xml.etree.ElementTree as ET  # nosec
           import boto3
+          from botocore.exceptions import ClientError
           from dateutil.parser import parse, ParserError
 
-          def lambda_handler(event, context):
-              url = os.environ['FEED_URL']
-              bucket_name = os.environ['BUCKET_NAME']
-              bucket_path = os.environ.get('BUCKET_PATH', '')
+          BUCKET_NAME = os.environ['BUCKET_NAME']
+          BUCKET_PATH = os.environ.get('BUCKET_PATH', '')
+          BLOG_SLUGS = os.environ.get('BLOG_SLUGS', 'aws')
+          FEED_URL = 'https://aws.amazon.com/blogs/{slug}/feed/'  # fixed host, only the slug varies
+          SLUG_PATTERN = re.compile(r'[a-z0-9-]{1,64}')
+          DEADLINE_RESERVE_MS = 30000
 
-              try:
-                  with urllib.request.urlopen(url, timeout=10) as response:  # nosec
-                      xml_data = response.read().decode('utf-8')
+          logger = logging.getLogger(__name__)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'INFO').upper(), logging.INFO))
+          s3_client = boto3.client('s3')
 
-                  malicious_strings = ['!ENTITY', ':include']
-                  for string in malicious_strings:
-                      if string in xml_data:
-                          return {
-                              'statusCode': 400,
-                              'body': f'Malicious content detected in the XML feed: {string}'
-                          }
+          def parse_slugs(value):
+              """Return (valid slugs without duplicates, invalid entries)."""
+              valid, invalid = [], []
+              for slug in (s.strip() for s in value.split(',')):
+                  if not slug:
+                      continue
+                  if SLUG_PATTERN.fullmatch(slug):
+                      if slug not in valid:
+                          valid.append(slug)
+                  else:
+                      invalid.append(slug)
+              return valid, invalid
 
-                  root = ET.fromstring(xml_data)  # nosec
+          def file_name(slug):
+              return 'blog_post.jsonl' if slug == 'aws' else f'blog_post_{slug}.jsonl'
 
-                  date_grouped_records = {}
+          def fetch(slug):
+              with urllib.request.urlopen(FEED_URL.format(slug=slug), timeout=10) as response:  # nosec
+                  xml_data = response.read().decode('utf-8')
+              for string in ['!ENTITY', ':include', '<!DOCTYPE']:
+                  if string in xml_data:
+                      raise ValueError(f'Malicious content detected in the XML feed: {string}')
+              return ET.fromstring(xml_data)  # nosec
 
-                  for item in root.findall('.//item'):
+          def records_by_day(slug, root):
+              date_grouped_records = {}
+              for item in root.findall('.//item'):
+                  try:
+                      title = item.find('title').text
+                      link = item.find('link').text
+                      description = item.find('description').text
+                      pub_date = item.find('pubDate').text
                       try:
-                          title = item.find('title').text
-                          link = item.find('link').text
-                          description = item.find('description').text
-                          pubDate = item.find('pubDate').text
-
-                          # Parsing and formatting pubDate to ISO 8601 format
-                          try:
-                              pubDate_datetime = parse(pubDate)
-                              formatted_date = pubDate_datetime.strftime('%Y-%m-%dT%H:%M:%SZ')
-                          except ParserError as e:
-                              print(f"Error parsing date: {pubDate}. Exception: {str(e)}")
+                          formatted_date = parse(pub_date).strftime('%Y-%m-%dT%H:%M:%SZ')
+                      except ParserError as exc:
+                          logger.warning(f"{slug}: error parsing date {pub_date}: {exc}")
+                          continue
+                      creator_element = item.find('{http://purl.org/dc/elements/1.1/}creator')
+                      creator = creator_element.text.strip() if creator_element is not None and creator_element.text else None
+                      for category in item.findall('category'):
+                          if not category.text:
                               continue
+                          date_grouped_records.setdefault(formatted_date[:10], []).append({
+                              'title': title,
+                              'link': link,
+                              'description': description,
+                              'date': formatted_date,
+                              'creator': creator,
+                              'category': category.text.strip(),
+                              'blog': slug,
+                          })
+                  except AttributeError as exc:
+                      logger.warning(f"{slug}: missing expected element in item: {exc}")
+              return date_grouped_records
 
-                          year, month, day = formatted_date[:10].split('-')
-                          date_key = f"{year}-{month}-{day}"
+          def save(slug, date_key, records):
+              """Merge records into the stored file for this blog and day. Key: link and category."""
+              year, month, day = date_key.split('-')
+              s3_key = f'{BUCKET_PATH}/year={year}/month={month}/day={day}/{file_name(slug)}'
+              stored = []
+              try:
+                  body = s3_client.get_object(Bucket=BUCKET_NAME, Key=s3_key)['Body'].read().decode('utf-8')
+                  stored = [json.loads(line) for line in body.splitlines() if line.strip()]
+              except ClientError as exc:
+                  if exc.response['Error']['Code'] != 'NoSuchKey':
+                      raise
+              merged = {}
+              for record in stored + records:
+                  record.setdefault('blog', slug)
+                  merged[(record.get('link'), record.get('category'))] = record
+              json_lines = '\n'.join(json.dumps(record) for record in merged.values())
+              s3_client.put_object(Body=json_lines, Bucket=BUCKET_NAME, Key=s3_key)
 
-                          creator_element = item.find('{http://purl.org/dc/elements/1.1/}creator')
-                          creator = creator_element.text.strip() if creator_element is not None else None
-
-                          categories = item.findall('category')
-                          for category in categories:
-                              json_data = {
-                                  'title': title,
-                                  'link': link,
-                                  'description': description,
-                                  'date': formatted_date,  # Using the formatted date
-                                  'creator': creator,
-                                  'category': category.text.strip()
-                              }
-                              if date_key not in date_grouped_records:
-                                  date_grouped_records[date_key] = []
-                              date_grouped_records[date_key].append(json_data)
-
-                      except AttributeError as e:
-                          print(f"Missing expected element in item: {ET.tostring(item, encoding='unicode')}. Exception: {str(e)}")
-                      except Exception as e:
-                          print(f"General error processing item: {ET.tostring(item, encoding='unicode')}. Exception: {str(e)}")
-
-                  s3_client = boto3.client('s3')
-
-                  for date_key, records in date_grouped_records.items():
-                      year, month, day = date_key.split('-')
-                      json_lines = '\n'.join(json.dumps(record) for record in records)
-                      s3_key = f'{bucket_path}/year={year}/month={month}/day={day}/blog_post.jsonl'
-                      s3_client.put_object(Body=json_lines, Bucket=bucket_name, Key=s3_key)
-
-                  return {
-                      'statusCode': 200,
-                      'body': json.dumps('XML data successfully stored in S3.')
-                  }
-
-              except urllib.error.URLError as e:
-                  return {
-                      'statusCode': 500,
-                      'body': json.dumps(f'Error fetching XML data: {str(e)}')
-                  }
-              except ET.ParseError as e:
-                  return {
-                      'statusCode': 500,
-                      'body': json.dumps(f'Error parsing XML data: {str(e)}')
-                  }
-              except boto3.exceptions.S3UploadFailedError as e:
-                  return {
-                      'statusCode': 500,
-                      'body': json.dumps(f'Error uploading to S3: {str(e)}')
-                  }
-              except Exception as e:
-                  return {
-                      'statusCode': 500,
-                      'body': json.dumps(f'Error: {str(e)}')
-                  }
+          def lambda_handler(event, context): #pylint: disable=W0613
+              slugs, invalid = parse_slugs(BLOG_SLUGS)
+              if invalid:
+                  logger.warning(f"Ignoring invalid blog slugs: {invalid}")
+              collected, failed, deferred = [], {}, []
+              for slug in slugs:
+                  if context is not None and context.get_remaining_time_in_millis() < DEADLINE_RESERVE_MS:
+                      deferred.append(slug)
+                      continue
+                  try:
+                      for date_key, records in records_by_day(slug, fetch(slug)).items():
+                          save(slug, date_key, records)
+                      collected.append(slug)
+                  except ClientError:
+                      raise  # S3 or KMS denied: data would be lost
+                  except Exception as exc: #pylint: disable=broad-exception-caught
+                      logger.warning(f"{slug}: {exc}")
+                      failed[slug] = str(exc)[:200]
+              result = {
+                  'blogs_collected': len(collected),
+                  'blogs_failed': failed,
+                  'blogs_deferred': deferred,
+                  'invalid_slugs': invalid,
+              }
+              logger.info(json.dumps(result))
+              if slugs and not collected:
+                  return {'statusCode': 500, 'body': json.dumps(result)}
+              return {'statusCode': 200, 'body': json.dumps(result)}
 
       Handler: 'index.lambda_handler'
       MemorySize: 256
-      Timeout: 60
+      Timeout: 300
       Role: !GetAtt LambdaRole.Arn
       Environment:
         Variables:
           BUCKET_NAME: !Ref DestinationBucket
           BUCKET_PATH: "aws-feeds/aws-feeds-blog-post"
-          FEED_URL: "https://aws.amazon.com/blogs/aws/feed/"
+          BLOG_SLUGS: !Ref BlogSlugs
     Metadata:
       cfn_nag:
         rules_to_suppress:

@@ -53,6 +53,10 @@ Metadata:
         Parameters:
           - EUCAccountIDs
       - Label:
+          default: 'AWS Feeds Module Configuration'
+        Parameters:
+          - AWSFeedsBlogSlugs
+      - Label:
           default: 'Kiro User Activity Module Configuration'
         Parameters:
           - KiroSourceBuckets
@@ -118,6 +122,8 @@ Metadata:
         default: 'Include AWS Backup Collection Module'
       IncludeAWSFeedsModule:
         default: 'Include AWS Feeds Module'
+      AWSFeedsBlogSlugs:
+        default: 'AWS blogs to collect (AWS Feeds Module)'
       IncludeISVFeedsModule:
         default: 'Include ISV Feeds Module'
       IncludeHealthEventsModule:
@@ -300,6 +306,11 @@ Parameters:
     Description: Collects AWS Feeds data
     AllowedValues: ['yes', 'no']
     Default: 'no'
+  AWSFeedsBlogSlugs:
+    Type: String
+    Description: "Comma-separated AWS blog names for the AWS Feeds module. Each name is the part after /blogs/ in the blog URL, for example big-data for https://aws.amazon.com/blogs/big-data/. Use aws for the AWS News Blog only."
+    AllowedPattern: "^[a-z0-9-]+(,[a-z0-9-]+)*$"
+    Default: "aws,apn,architecture,aws-cloud-financial-management,aws-insights,awsforsap,awsmarketplace,big-data,business-intelligence,compute,contact-center,containers,database,desktop-and-application-streaming,developer,devops,dotnet,enterprise-strategy,gametech,hpc,ibm-redhat,industries,infrastructure-and-automation,infrastructure-sustainability,iot,machine-learning,media,messaging-and-targeting,migration-and-modernization,mobile,modernizing-with-aws,mt,multicloud,networking-and-content-delivery,opensource,physical-ai,publicsector,quantum-computing,robotics,security,smb,social-impact,spatial,startups,storage,supply-chain,training-and-certification,web3"
   IncludeISVFeedsModule:
     Type: String
     Description: Collects ISV Feeds data
@@ -1541,6 +1552,7 @@ Resources:
         StepFunctionTemplate: !FindInMap [StepFunctionCode, standalone-state-machine, TemplatePath]
         StepFunctionExecutionRoleARN: !GetAtt StepFunctionExecutionRole.Arn
         SchedulerExecutionRoleARN: !GetAtt SchedulerExecutionRole.Arn
+        BlogSlugs: !Ref AWSFeedsBlogSlugs
 
   ISVFeedsModule:
     Type: AWS::CloudFormation::Stack
