@@ -185,11 +185,7 @@ data-collection/test/clean-html.py
 # The intent here is to have Kiro redirect all steering to the .ai folder and retain only the minimal redirection in the repo
 .kiro/*
 !.kiro/steering/
-!.kiro/steering/ai-specs-readme.md
-!.kiro/steering/implementation.md
-!.kiro/steering/project-standards.md
-!.kiro/steering/pr-review.md
-!.kiro/steering/pr-testing.md
+.kiro/steering/_wip/
 sqlite_mcp_server.db
 
 .ai/*
