@@ -151,7 +151,7 @@ Resources:
           """
           Lambda to collect reference data: RDS DB engine versions, EC2 instance types,
           ElastiCache engine versions and offerings, and the AWS Health service lifecycle catalog
-          Author: Soham Majumder
+          Author: Soham Majumder, Eric Christensen
           """
           import os
           import json
