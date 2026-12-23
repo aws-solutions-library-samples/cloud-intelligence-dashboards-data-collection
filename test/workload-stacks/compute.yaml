@@ -1,0 +1,538 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Metadata:
+  cfn-lint:
+    config:
+      # Network ids are String parameters (default '') so a Lambda-only deploy works without a VPC.
+      ignore_checks: [W1030]
+Description: >-
+  CID test workload, compute part (nested stack of cid-test-workload.yaml). The resources that stay
+  deployed between weekly windows (EC2 instance and volume, RDS, Aurora, DocumentDB, ECS, a small Lambda) and the
+  EventBridge Scheduler schedules that start and stop them. The parent decides what is on and passes
+  resolved true/false flags; the manager Lambda in the parent reads the ids from the outputs.
+  DRAFT: not deployed end to end.
+
+Parameters:
+  EnableEc2: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableRds: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableAurora: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableDocDb: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableEcs: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  EnableLambdaInventory: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  KeepEc2Running: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  ResourcePrefix:
+    Type: String
+    Description: Prefix for named resources, passed from the parent.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,14}-$'
+  # Network, from the network nested stack. Empty when no module needs a VPC.
+  SubnetAId: {Type: String, Default: ''}
+  SubnetBId: {Type: String, Default: ''}
+  SubnetAAz: {Type: String, Default: '', Description: Availability Zone of subnet A (for the EBS volume)}
+  SecurityGroupId: {Type: String, Default: ''}
+  DbSubnetGroupName: {Type: String, Default: ''}
+  # Sizing
+  Ec2InstanceType: {Type: String, Default: t4g.nano}
+  LatestAmiId: {Type: 'AWS::EC2::Image::Id', Description: 'AMI id, resolved by the parent from its SSM parameter'}
+  RdsInstanceClass: {Type: String, Default: db.t4g.micro}
+  AuroraMaxCapacity: {Type: Number, Default: 1}
+  EcsTaskCount: {Type: Number, Default: 1}
+  # Tags and schedules
+  InfraDivision: {Type: String}
+  InfraApplication: {Type: String}
+  InfraEnv: {Type: String}
+  InstanceSchedulerTag: {Type: String, Default: cid-test-weekly}
+  ScheduleTimezone: {Type: String, Default: UTC}
+  UpSchedule: {Type: String}
+  DownSchedule: {Type: String}
+  DownRetrySchedule: {Type: String}
+
+Conditions:
+  ModEc2: !Equals [!Ref EnableEc2, 'true']
+  ModRds: !Equals [!Ref EnableRds, 'true']
+  ModAurora: !Equals [!Ref EnableAurora, 'true']
+  ModDocDb: !Equals [!Ref EnableDocDb, 'true']
+  ModEcs: !Equals [!Ref EnableEcs, 'true']
+  ModLambda: !Equals [!Ref EnableLambdaInventory, 'true']
+  StopEc2: !And [!Condition ModEc2, !Equals [!Ref KeepEc2Running, 'false']]
+
+Outputs:
+  # The parent's Resilience Hub app maps this stack by name.
+  StackName: {Value: !Ref AWS::StackName}
+  InstanceId: {Condition: ModEc2, Value: !Ref Ec2Instance}
+  VolumeId: {Condition: ModEc2, Value: !Ref DataVolume}
+  DbInstanceId: {Condition: ModRds, Value: !Ref DbInstance}
+  AuroraClusterId: {Condition: ModAurora, Value: !Ref AuroraCluster}
+  DocDbClusterId: {Condition: ModDocDb, Value: !Ref DocDbCluster}
+  EcsClusterName: {Condition: ModEcs, Value: !Ref EcsCluster}
+  EcsServiceName: {Condition: ModEcs, Value: !GetAtt EcsService.Name}
+  EcrCachePrefix: {Condition: ModEcs, Value: !Sub '${ResourcePrefix}ecr-public'}
+
+Resources:
+  # ---------------------------------------------------------------- inventory: EC2, EBS, ENI
+  Ec2Instance:
+    Type: AWS::EC2::Instance
+    Condition: ModEc2
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref Ec2InstanceType
+      SubnetId: !Ref SubnetAId
+      SecurityGroupIds: [!Ref SecurityGroupId]
+      Tags:
+        - {Key: Name, Value: !Sub '${ResourcePrefix}ec2'}
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  DataVolume:
+    Type: AWS::EC2::Volume
+    Condition: ModEc2
+    DeletionPolicy: Delete
+    Properties:
+      AvailabilityZone: !Ref SubnetAAz
+      Size: 1
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - {Key: Name, Value: !Sub '${ResourcePrefix}data'}
+        - {Key: cid-test-backup, Value: 'true'}
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Project, Value: cid-test}
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Condition: ModEc2
+    Properties: {InstanceId: !Ref Ec2Instance, VolumeId: !Ref DataVolume, Device: /dev/sdf}
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: ModRds
+    DeletionPolicy: Delete
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: F24
+            reason: "Test database with no data; the password is generated and kept in Secrets Manager (ManageMasterUserPassword)"
+          - id: F80
+            reason: "Throwaway test database; the stack must delete it cleanly"
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: mysql
+      DBInstanceClass: !Ref RdsInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      MasterUsername: cidadmin
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnetGroupName
+      VPCSecurityGroups: [!Ref SecurityGroupId]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      Tags:
+        - {Key: cid-test-backup, Value: 'true'}
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: ModAurora
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: aurora-mysql
+      MasterUsername: cidadmin
+      ManageMasterUserPassword: true
+      StorageEncrypted: true
+      DBSubnetGroupName: !Ref DbSubnetGroupName
+      VpcSecurityGroupIds: [!Ref SecurityGroupId]
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      ServerlessV2ScalingConfiguration: {MinCapacity: 0.5, MaxCapacity: !Ref AuroraMaxCapacity}
+      Tags:
+        - {Key: cid-test-backup, Value: 'true'}
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  AuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: ModAurora
+    DeletionPolicy: Delete
+    Properties:
+      Engine: aurora-mysql
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceClass: db.serverless
+      PubliclyAccessible: false
+
+  # ---------------------------------------------------------------- inventory (DocumentDB instances)
+  # Instance-based cluster with one serverless instance: the inventory collector lists DocumentDB
+  # instances (elastic clusters are a different API). Serverless at 0.5 DCU is the cheapest instance.
+  # Not tagged cid-test-backup, so AWS Backup leaves it alone.
+  DocDbCluster:
+    Type: AWS::DocDB::DBCluster
+    Condition: ModDocDb
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      EngineVersion: '5.0.0'
+      MasterUsername: cidadmin
+      ManageMasterUserPassword: true
+      StorageEncrypted: true
+      DBSubnetGroupName: !Ref DbSubnetGroupName
+      VpcSecurityGroupIds: [!Ref SecurityGroupId]
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      ServerlessV2ScalingConfiguration: {MinCapacity: 0.5, MaxCapacity: 1}
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  DocDbInstance:
+    Type: AWS::DocDB::DBInstance
+    Condition: ModDocDb
+    DeletionPolicy: Delete
+    Properties:
+      DBClusterIdentifier: !Ref DocDbCluster
+      DBInstanceClass: db.serverless
+
+  # ---------------------------------------------------------------- ecs-chargeback
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Condition: ModEcs
+    Properties: {ClusterName: !Sub '${ResourcePrefix}cluster'}
+
+  EcsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: ModEcs
+    Properties:
+      Family: !Sub '${ResourcePrefix}sleeper'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: sleeper
+          # public.ecr.aws/amazonlinux/amazonlinux:2023 through the pull-through cache (no internet in the VPC).
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${ResourcePrefix}ecr-public/amazonlinux/amazonlinux:2023'
+          Essential: true
+          Command: [sleep, infinity]
+
+  EcsService:
+    Type: AWS::ECS::Service
+    Condition: ModEcs
+    DependsOn: EcrPullThroughCache
+    Properties:
+      ServiceName: !Sub '${ResourcePrefix}service'
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref EcsTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 0
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref SubnetAId, !Ref SubnetBId]
+          SecurityGroups: [!Ref SecurityGroupId]
+      Tags:
+        - {Key: division, Value: !Ref InfraDivision}
+        - {Key: application, Value: !Ref InfraApplication}
+        - {Key: env, Value: !Ref InfraEnv}
+        - {Key: Schedule, Value: !Ref InstanceSchedulerTag}
+        - {Key: Project, Value: cid-test}
+
+  # The VPC has no internet route, so the task image comes through an ECR pull-through cache of
+  # public.ecr.aws. The first pull creates repository ${ResourcePrefix}ecr-public/amazonlinux/amazonlinux;
+  # the parent's teardown deletes it (deleting this rule does not).
+  EcrPullThroughCache:
+    Type: AWS::ECR::PullThroughCacheRule
+    Condition: ModEcs
+    Properties:
+      EcrRepositoryPrefix: !Sub '${ResourcePrefix}ecr-public'
+      UpstreamRegistryUrl: public.ecr.aws
+
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: ModEcs
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
+      Policies:
+        - PolicyName: pull-through-cache
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ecr:BatchImportUpstreamImage, ecr:CreateRepository]
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ResourcePrefix}ecr-public/*'
+
+  # ---------------------------------------------------------------- inventory: Lambda (also billed when invoked)
+  TestFunction:
+    Type: AWS::Lambda::Function
+    Condition: ModLambda
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}hello'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 10
+      Role: !GetAtt TestFunctionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              return {"ok": True}
+      Tags:
+        - {Key: Project, Value: cid-test}
+
+  TestFunctionRole:
+    Type: AWS::IAM::Role
+    Condition: ModLambda
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+
+  # Invokes the tiny test function weekly so Lambda also appears in billing.
+  HelloSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModLambda
+    Properties:
+      Name: !Sub '${ResourcePrefix}hello'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !GetAtt TestFunction.Arn
+        RoleArn: !GetAtt HelloSchedulerRole.Arn
+        Input: '{}'
+
+  HelloSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: ModLambda
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: invoke-hello
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt TestFunction.Arn}]
+
+  # ================================================================ instance scheduling
+  # EventBridge Scheduler universal targets call the service APIs directly, so EC2, RDS, Aurora, DocumentDB and ECS
+  # start and stop on a schedule with no Lambda. The Schedule tag on the resources matches the tag
+  # AWS Instance Scheduler on AWS reads, so that solution can replace these later without retagging.
+  InstanceSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: start-stop
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition: {StringEquals: {'aws:ResourceTag/aws:cloudformation:stack-name': !Ref 'AWS::StackName'}}
+              - Effect: Allow
+                Action: [rds:StartDBInstance, rds:StopDBInstance]
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:*'
+              - Effect: Allow
+                Action: [rds:StartDBCluster, rds:StopDBCluster]
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:*'
+              - Effect: Allow
+                Action: ecs:UpdateService
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${ResourcePrefix}cluster/*'
+
+  Ec2StartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: StopEc2
+    Properties:
+      Name: !Sub '${ResourcePrefix}ec2-start'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:startInstances
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"InstanceIds": ["${Ec2Instance}"]}'
+
+  Ec2StopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: StopEc2
+    Properties:
+      Name: !Sub '${ResourcePrefix}ec2-stop'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:stopInstances
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"InstanceIds": ["${Ec2Instance}"]}'
+
+  RdsStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModRds
+    Properties:
+      Name: !Sub '${ResourcePrefix}rds-start'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:startDBInstance
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
+
+  # Stop runs twice: a manual snapshot taken at the retry slot can block the first attempt.
+  RdsStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModRds
+    Properties:
+      Name: !Sub '${ResourcePrefix}rds-stop'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBInstance
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
+
+  RdsStopRetrySchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModRds
+    Properties:
+      Name: !Sub '${ResourcePrefix}rds-stop-retry'
+      ScheduleExpression: !Ref DownRetrySchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBInstance
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbInstanceIdentifier": "${DbInstance}"}'
+
+  AuroraStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModAurora
+    Properties:
+      Name: !Sub '${ResourcePrefix}aurora-start'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:startDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
+
+  AuroraStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModAurora
+    Properties:
+      Name: !Sub '${ResourcePrefix}aurora-stop'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
+
+  AuroraStopRetrySchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModAurora
+    Properties:
+      Name: !Sub '${ResourcePrefix}aurora-stop-retry'
+      ScheduleExpression: !Ref DownRetrySchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:rds:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${AuroraCluster}"}'
+
+  DocDbStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-start'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:startDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
+
+  DocDbStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-stop'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
+
+  DocDbStopRetrySchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModDocDb
+    Properties:
+      Name: !Sub '${ResourcePrefix}docdb-stop-retry'
+      ScheduleExpression: !Ref DownRetrySchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:docdb:stopDBCluster
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"DbClusterIdentifier": "${DocDbCluster}"}'
+
+  EcsUpSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModEcs
+    Properties:
+      Name: !Sub '${ResourcePrefix}ecs-up'
+      ScheduleExpression: !Ref UpSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"Cluster": "${EcsCluster}", "Service": "${EcsService.Name}", "DesiredCount": ${EcsTaskCount}}'
+
+  EcsDownSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ModEcs
+    Properties:
+      Name: !Sub '${ResourcePrefix}ecs-down'
+      ScheduleExpression: !Ref DownSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
+        RoleArn: !GetAtt InstanceSchedulerRole.Arn
+        Input: !Sub '{"Cluster": "${EcsCluster}", "Service": "${EcsService.Name}", "DesiredCount": 0}'

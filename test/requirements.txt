@@ -1,0 +1,5 @@
+# Test harness (test/*.py, test/*.sh). Install into the repo venv:
+#   python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
+boto3>=1.44
+pytest>=9.0
+PyYAML>=6.0

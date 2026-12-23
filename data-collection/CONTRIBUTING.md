@@ -36,6 +36,8 @@ For the purpose of testing, Python and shell scripts will make use of default AW
 
 Make sure you configure credentials for an organizations management account that will have the necessary permission to retrieve information from itself and other member accounts.
 
+That account needs CloudFormation StackSets trusted access, once: `aws cloudformation activate-organizations-access`.
+
 `aws configure` can be used to setup the AWS credentials in your local environment.
 
 ### Steps
@@ -83,6 +85,22 @@ To tear down all stacks and clean up without running tests:
 ```bash
 ./test/run-test-from-scratch.sh --teardown
 ```
+
+### Separate accounts, test workload and pull requests
+
+By default the test uses one account for everything. To test with a separate data collection account and
+one or more management (payer) accounts, copy `test/test-harness-example.config.yaml` to
+`test/test-harness.config.yaml` (gitignored) and set the AWS profiles, region and prefixes. Without that
+file the test behaves as described above.
+
+- `test/workload-stacks/deploy-workload.sh` deploys a small test workload (EC2, RDS, ECS, Bedrock and Kiro
+  usage, and more) so the modules have something to collect. See [test/workload-stacks/README.md](../test/workload-stacks/README.md).
+- `pre_test_lambda` / `post_test_lambda` in the config run Lambdas before and after the test, for example the
+  workload manager to start and stop test resources.
+- `test/pr-test.sh <branch>` or `test/pr-test.sh pr/<number>` runs the test against one branch or pull
+  request in a temporary git worktree and writes a summary to `test/results/`.
+- Steps, how to read a failure, and the safety rules: [.ai/specs/pr-testing/pr-testing.md](../.ai/specs/pr-testing/pr-testing.md).
+  How to review a change against the project steering: [.ai/specs/pr-review/pr-review.md](../.ai/specs/pr-review/pr-review.md).
 
 ### Kiro User Activity module
 

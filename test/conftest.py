@@ -7,6 +7,7 @@ import boto3
 import pytest
 
 from utils import prepare_stacks, cleanup_stacks
+import test_harness_config as cfg
 
 logger = logging.getLogger(__name__)
 _start_time = None
@@ -43,7 +44,9 @@ def s3client():
 
 @pytest.fixture(scope='session')
 def compute_optimizer():
-    return boto3.client('compute-optimizer')
+    # The Compute Optimizer module starts its export jobs in the management (payer) account, so look there.
+    # With no management entries in the config, the data collection account is the management account.
+    return cfg.session_for(cfg.MANAGEMENT[0]).client('compute-optimizer') if cfg.MANAGEMENT else boto3.client('compute-optimizer')
 
 
 @pytest.fixture(scope='session')
@@ -52,10 +55,14 @@ def account_id():
 
 @pytest.fixture(scope='session')
 def org_unit_id():
+    if cfg.MANAGEMENT:  # management accounts from the config: utils looks up each one's root
+        return None
     return boto3.client("organizations").list_roots()["Roots"][0]["Id"]
 
 @pytest.fixture(scope='session')
 def org_unit_id():
+    if cfg.MANAGEMENT:  # management accounts from the config: utils looks up each one's root
+        return None
     return boto3.client("organizations").list_roots()["Roots"][0]["Id"]
 
 @pytest.fixture(scope='session')
@@ -99,8 +106,13 @@ def mode(request):
 
 @pytest.fixture(scope='session', autouse=True)
 def prepare_setup(athena, cloudformation, s3, s3client, account_id, org_unit_id, bucket, start_time, mode, glue):
+    run, ask = cfg.teardown('before')  # test-harness.config.yaml: remove stacks left from an earlier run first
+    if run:
+        logger.info('teardown_before: removing stacks from an earlier run')
+        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue, ask=ask)
     yield prepare_stacks(cloudformation=cloudformation, account_id=account_id, org_unit_id=org_unit_id, bucket=bucket, s3=s3, s3client=s3client)
 
     mode = pytest.params.get('mode', mode)
-    if mode != "no-teardown":
-        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue)
+    run, ask = cfg.teardown('after')
+    if mode != "no-teardown" and run:
+        cleanup_stacks(cloudformation=cloudformation, account_id=account_id, s3=s3, s3client=s3client, athena=athena, glue=glue, ask=ask)

@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 
+import test_harness_config as cfg  # optional test-harness.config.yaml; without it nothing changes
+
 
 logger = logging.getLogger(__name__)
 version = json.load(open('data-collection/utils/version.json'))['version']
@@ -26,9 +28,9 @@ UNDERLINE = '\033[4m'
 region = boto3.session.Session().region_name
 account_id = boto3.client('sts').get_caller_identity()['Account']
 
-PREFIX = "CID-DC-"
-BUCKET_PREFIX='cid-data-'
-REGIONS = "us-east-1,eu-west-1"
+PREFIX = cfg.PREFIX                 # default "CID-DC-"
+BUCKET_PREFIX = cfg.BUCKET_PREFIX   # default 'cid-data-'
+REGIONS = cfg.REGIONS               # default "us-east-1,eu-west-1"
 # Kiro source bucket holding the test user-activity CSVs. Defaults to the
 # per-account naming convention; override with KIRO_SOURCE_BUCKETS to point at
 # a specific bucket without committing an account id to source control.
@@ -156,12 +158,68 @@ def watch_stacks(cloudformation, stack_names = None):
         time.sleep(5)
 
 
+def _bucket_policy(s3c, bucket):
+    '''The bucket policy as a dict; an empty policy only when the bucket has none (other errors are raised).'''
+    try:
+        return json.loads(s3c.get_bucket_policy(Bucket=bucket)['Policy'])
+    except s3c.exceptions.ClientError as exc:
+        if exc.response['Error']['Code'] != 'NoSuchBucketPolicy':
+            raise
+        return {'Version': '2012-10-17', 'Statement': []}
+
+
+def revoke_template_read(bucket):
+    '''Remove the statement grant_template_read added; delete the policy if nothing else is left.'''
+    s3c = boto3.client('s3')
+    policy = _bucket_policy(s3c, bucket)
+    kept = [s for s in policy['Statement'] if s.get('Sid') != 'CidTestManagementTemplateRead']
+    if len(kept) == len(policy['Statement']):
+        return
+    logger.info(f'removing the management template read grant from {bucket}')
+    if kept:
+        s3c.put_bucket_policy(Bucket=bucket, Policy=json.dumps(dict(policy, Statement=kept)))
+    else:
+        s3c.delete_bucket_policy(Bucket=bucket)
+
+
+def grant_template_read(bucket, account_ids):
+    '''Let the management accounts read the uploaded templates (cfn/*). Only used with management accounts in the config.'''
+    s3c = boto3.client('s3')
+    policy = _bucket_policy(s3c, bucket)
+    policy['Statement'] = [s for s in policy['Statement'] if s.get('Sid') != 'CidTestManagementTemplateRead']
+    policy['Statement'].append({
+        'Sid': 'CidTestManagementTemplateRead',
+        'Effect': 'Allow',
+        'Principal': {'AWS': [f'arn:aws:iam::{a}:root' for a in sorted(set(account_ids))]},
+        'Action': 's3:GetObject',
+        'Resource': f'arn:aws:s3:::{bucket}/cfn/*',
+    })
+    logger.info(f'granting s3:GetObject on {bucket}/cfn/* to {sorted(set(account_ids))}')
+    s3c.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
+
+
+def declared_parameters(cloudformation, url, parameters):
+    '''Drop parameters the template does not declare (CloudFormation rejects them). This lets one harness
+    deploy another branch's templates, e.g. a baseline from main where module parameters were renamed.'''
+    try:
+        declared = {p['ParameterKey'] for p in cloudformation.get_template_summary(TemplateURL=url)['Parameters']}
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(f'cannot read the parameters of {url}, passing all of them: {exc}')
+        return parameters
+    dropped = [p['ParameterKey'] for p in parameters if p['ParameterKey'] not in declared]
+    if dropped:
+        logger.warning(f'{url.rsplit("/", 1)[-1]} does not declare {", ".join(dropped)}: not passed')
+    return [p for p in parameters if p['ParameterKey'] in declared]
+
+
 def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dict]):
 
+    parameters = declared_parameters(cloudformation, url, parameters)
     options = dict(
         StackName=stack_name,
         Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM', 'CAPABILITY_AUTO_EXPAND'],
-        Tags=[ {'Key': 'branch', 'Value': 'branch'},],
+        # stack_tags from test-harness.config.yaml; CloudFormation propagates stack tags to the resources.
+        Tags=[{'Key': 'branch', 'Value': 'branch'}] + [t for t in cfg.STACK_TAGS if t['Key'] != 'branch'],
         NotificationARNs=[],
         TemplateURL=url,
         Parameters=parameters,
@@ -193,39 +251,46 @@ def deploy_stack(cloudformation, stack_name: str, url: str, parameters: list[dic
 def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
     logger.info(f"account_id={account_id} region={boto3.session.Session().region_name}")
 
-    deploy_stack(
-        cloudformation=cloudformation,
-        stack_name=f'{PREFIX}OptimizationDataReadPermissionsStack',
-        url=f'https://{bucket}.s3.amazonaws.com/cfn/data-collection/v{version}/deploy-data-read-permissions.yaml',
-        parameters=[
-            {'ParameterKey': 'CFNSourceBucket',                 'ParameterValue': bucket},
-            {'ParameterKey': 'DataCollectionAccountID',         'ParameterValue': account_id},
-            {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
-            {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
-            {'ParameterKey': 'AllowModuleReadInMgmt',           'ParameterValue': "yes"},
-            {'ParameterKey': 'OrganizationalUnitIds',           'ParameterValue': org_unit_id},
-            {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
-            {'ParameterKey': 'IncludeBudgetsModule',            'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeComputeOptimizerModule',   'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeCostAnomalyModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeSupportCasesModule',       'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeECSChargebackModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeInventoryCollectorModule', 'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRDSUtilizationModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRDSModule',                'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeRightsizingModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeTAModule',                 'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeTransitGatewayModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeBackupModule',             'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeHealthEventsModule',       'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeLicenseManagerModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeServiceQuotasModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeResilienceHubModule',      'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
-            {'ParameterKey': 'IncludeOpsAgentModule',        'ParameterValue': "yes"},
-       ]
-    )
+    # Read permissions go in each management account. Without management accounts in the config: this account, as before.
+    read_targets = [(cloudformation, org_unit_id)]
+    if cfg.MANAGEMENT:
+        sessions = [cfg.session_for(m) for m in cfg.MANAGEMENT]
+        read_targets = [(s.client('cloudformation'), s.client('organizations').list_roots()['Roots'][0]['Id']) for s in sessions]
+        grant_template_read(bucket, [m['account_id'] for m in cfg.MANAGEMENT])
+    for read_cloudformation, read_org_unit_id in read_targets:
+        deploy_stack(
+            cloudformation=read_cloudformation,
+            stack_name=f'{PREFIX}OptimizationDataReadPermissionsStack',
+            url=f'https://{bucket}.s3.amazonaws.com/cfn/data-collection/v{version}/deploy-data-read-permissions.yaml',
+            parameters=[
+                {'ParameterKey': 'CFNSourceBucket',                 'ParameterValue': bucket},
+                {'ParameterKey': 'DataCollectionAccountID',         'ParameterValue': account_id},
+                {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
+                {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
+                {'ParameterKey': 'AllowModuleReadInMgmt',           'ParameterValue': "yes"},
+                {'ParameterKey': 'OrganizationalUnitIds',           'ParameterValue': read_org_unit_id},
+                {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
+                {'ParameterKey': 'IncludeBudgetsModule',            'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeComputeOptimizerModule',   'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeCostAnomalyModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeSupportCasesModule',       'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeECSChargebackModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeInventoryCollectorModule', 'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRDSUtilizationModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRDSModule',                'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeRightsizingModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeTAModule',                 'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeTransitGatewayModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeBackupModule',             'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeHealthEventsModule',       'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeLicenseManagerModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeServiceQuotasModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeResilienceHubModule',      'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeMarketplaceModule',        'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeIdentityCenterModule',     'ParameterValue': "yes"},
+                {'ParameterKey': 'IncludeOpsAgentModule',           'ParameterValue': "yes"},
+           ]
+        )
 
     deploy_stack(
         cloudformation=cloudformation,
@@ -237,7 +302,7 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
             {'ParameterKey': 'DestinationBucket',               'ParameterValue': BUCKET_PREFIX},
             {'ParameterKey': 'Schedule',                        'ParameterValue': 'rate(1 day)'},
             {'ParameterKey': 'ScheduleFrequent',                'ParameterValue': 'rate(1 day)'},
-            {'ParameterKey': 'ManagementAccountID',             'ParameterValue': account_id},
+            {'ParameterKey': 'ManagementAccountID',             'ParameterValue': cfg.management_account_ids(account_id)},
             {'ParameterKey': 'ManagementAccountRole',           'ParameterValue': "Lambda-Assume-Role-Management-Account"},
             {'ParameterKey': 'MultiAccountRoleName',            'ParameterValue': "Optimization-Data-Multi-Account-Role"},
             {'ParameterKey': 'ResourcePrefix',                  'ParameterValue': PREFIX},
@@ -274,10 +339,15 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
 
     # Wait for data collection stacks first (summarization depends on exports from data collection)
     logger.info('Waiting for data collection stacks')
-    watch_stacks(cloudformation, [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-    ])
+    if cfg.MANAGEMENT:
+        for read_cloudformation, _ in read_targets:
+            watch_stacks(read_cloudformation, [f'{PREFIX}OptimizationDataReadPermissionsStack'])
+        watch_stacks(cloudformation, [f'{PREFIX}OptimizationDataCollectionStack'])
+    else:
+        watch_stacks(cloudformation, [
+            f'{PREFIX}OptimizationDataReadPermissionsStack',
+            f'{PREFIX}OptimizationDataCollectionStack',
+        ])
 
     # Deploy summarization after data collection exports are available
     deploy_stack(
@@ -294,6 +364,47 @@ def initial_deploy_stacks(cloudformation, account_id, org_unit_id, bucket):
     watch_stacks(cloudformation, [
         f'{PREFIX}SupportCaseSummarizationStack'
     ])
+
+    problems = stack_problems(cloudformation, account_id, read_targets)
+    if problems:  # stop here: collection and every table test would fail without these stacks
+        raise RuntimeError('Deploy failed, not running collection or tests: ' + '; '.join(problems))
+    logger.info('All stacks deployed')
+
+
+def _failure_reason(cloudformation, stack_name):
+    '''First FAILED reason of the latest stack with this name, including one deleted after a failed create.'''
+    try:
+        summaries = [s for s in cloudformation.get_paginator('list_stacks').paginate().search('StackSummaries')
+                     if s['StackName'] == stack_name]
+        stack_id = max(summaries, key=lambda s: s['CreationTime'])['StackId']
+        events = cloudformation.describe_stack_events(StackName=stack_id)['StackEvents']
+        failed = [e for e in reversed(events) if 'FAILED' in e['ResourceStatus'] and e.get('ResourceStatusReason')
+                  and 'cancelled' not in e['ResourceStatusReason']]
+        return f"{failed[0]['LogicalResourceId']}: {failed[0]['ResourceStatusReason']}" if failed else 'no failure reason found'
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return f'reason unknown ({exc})'
+
+
+def stack_problems(cloudformation, account_id, read_targets=None):
+    '''Stacks of this run that are not CREATE_COMPLETE or UPDATE_COMPLETE, as "<account> <stack>: <status> (<reason>)".
+    A failed create is deleted (OnFailure=DELETE), so a missing stack counts as failed.'''
+    read_stack = f'{PREFIX}OptimizationDataReadPermissionsStack'
+    checks = [(cloudformation, account_id, f'{PREFIX}OptimizationDataCollectionStack'),
+              (cloudformation, account_id, f'{PREFIX}SupportCaseSummarizationStack')]
+    if cfg.MANAGEMENT:
+        checks += [(cfg.session_for(m).client('cloudformation'), m['account_id'], read_stack) for m in cfg.MANAGEMENT]
+    else:
+        checks.append((cloudformation, account_id, read_stack))
+    problems = []
+    for client, account, stack_name in checks:
+        try:
+            status = client.describe_stacks(StackName=stack_name)['Stacks'][0]['StackStatus']
+        except client.exceptions.ClientError:
+            status = 'missing'
+        logger.info(f'{account} {stack_name}: {status}')
+        if status not in ('CREATE_COMPLETE', 'UPDATE_COMPLETE'):
+            problems.append(f'{account} {stack_name}: {status} ({_failure_reason(client, stack_name)})')
+    return problems
 
 
 def launch_(state_machine_arns, lambda_arns=None, lambda_norun_arns=None, wait=True):
@@ -457,51 +568,154 @@ def trigger_update(account_id):
     launch_(state_machine_arns, lambda_arns, lambda_norun_arns, wait=True)
 
 
-def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue):
-
-    try:
-        choice = input('Run teardown and delete all stacks? (y/N): ')
-        if choice.lower() != 'y':
-            logger.info('Teardown skipped')
+def cleanup_stacks(cloudformation, account_id, s3, s3client, athena, glue, ask=True):  # pylint: disable=unused-argument  # athena kept for callers
+    ''' delete the stacks, data and tables. ask=False skips the y/N prompt (teardown_before/after: yes in the config) '''
+    if ask:
+        try:
+            choice = input('Run teardown and delete all stacks? (y/N): ')
+            if choice.lower() != 'y':
+                logger.info('Teardown skipped')
+                return
+        except EOFError:
+            logger.info('Non-interactive mode, skipping teardown')
             return
-    except EOFError:
-        logger.info('Non-interactive mode, skipping teardown')
-        return
 
     try:
         clean_bucket(s3=s3, s3client=s3client, account_id=account_id)
     except Exception as exc:
         logger.warning(f'Exception: {exc}')
 
-    for stack_name in [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-        f'{PREFIX}SupportCaseSummarizationStack'
-        ]:
+    stop_executions()  # a collection still running from an earlier run writes to the bucket after it is emptied
+    # Summarization imports the data collection stack's bucket export, so CloudFormation refuses to delete the
+    # data collection stack while summarization exists ("Cannot delete export ... in use"): delete it first.
+    # The data bucket must be empty when its stack is deleted, so empty it again right before, and once more on a retry.
+    groups = ([f'{PREFIX}SupportCaseSummarizationStack'],
+              [f'{PREFIX}OptimizationDataReadPermissionsStack', f'{PREFIX}OptimizationDataCollectionStack'],
+              [f'{PREFIX}OptimizationDataCollectionStack'])  # retry, only if the delete failed
+    for number, group in enumerate(groups):
+        if number == 2 and not _exists(cloudformation, group[0]):
+            break
+        if number:
+            clean_bucket(s3=s3, s3client=s3client, account_id=account_id)
+        for stack_name in group:
+            try:
+                cloudformation.delete_stack(StackName=stack_name)
+                logger.info(f'deleting {stack_name} initiated' + (' (retry)' if number == 2 else ''))
+            except cloudformation.exceptions.ClientError as exc:
+                logger.error(f'{stack_name} {exc}')
+        watch_stacks(cloudformation, list(group))
+    for management in cfg.MANAGEMENT:  # read permissions in the management accounts from the config
+        read_cloudformation = cfg.session_for(management).client('cloudformation')
         try:
-            cloudformation.delete_stack(StackName=stack_name)
-            logger.info(f'deleting {stack_name} initiated')
-        except cloudformation.exceptions.ClientError as exc:
-            logger.error(f'{stack_name} {exc}')
-
-    watch_stacks(cloudformation, [
-        f'{PREFIX}OptimizationDataReadPermissionsStack',
-        f'{PREFIX}OptimizationDataCollectionStack',
-        f'{PREFIX}SupportCaseSummarizationStack',
-    ])
-    try:
-        logger.info('Deleting all athena tables in optimization_data')
-        tables = athena.list_table_metadata(CatalogName='AwsDataCatalog', DatabaseName='optimization_data')['TableMetadataList']
-        for table in tables:
-            logger.info('Deleting ' + table["Name"])
-            athena_query(athena=athena, sql_query=f'DROP TABLE `{table["Name"]}`;', database='optimization_data')
-    except Exception:
-        pass
-
+            read_cloudformation.delete_stack(StackName=f'{PREFIX}OptimizationDataReadPermissionsStack')
+            logger.info(f"deleting {PREFIX}OptimizationDataReadPermissionsStack in {management['account_id']} initiated")
+        except read_cloudformation.exceptions.ClientError as exc:
+            logger.error(f"{management['account_id']} {exc}")
+        watch_stacks(read_cloudformation, [f'{PREFIX}OptimizationDataReadPermissionsStack'])
+    if cfg.MANAGEMENT and os.environ.get('bucket'):
+        try:
+            revoke_template_read(os.environ['bucket'])
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(f'template read grant not removed from {os.environ["bucket"]}: {exc}')
+    left = remaining_stacks(cloudformation)
+    if left:  # a surviving stack would be updated, not recreated, so the tables dropped below would never come back
+        raise RuntimeError('Teardown incomplete, stacks still exist (tables kept): ' + '; '.join(left))
+    # No Athena queries from here on: their results go to the data bucket, and Athena creates that bucket again
+    # if it is missing, which then fails the next create of the data collection stack ("already exists").
+    # Deleting the Glue database deletes its tables too.
     try:
         glue.delete_database(CatalogId='AwsDataCatalog', Name='optimization_data')
-    except Exception:
+        logger.info('Deleted Glue database optimization_data and its tables')
+    except glue.exceptions.EntityNotFoundException:
         pass
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(f'Glue database optimization_data not deleted: {exc}')
+    delete_orphan_data_bucket(s3, s3client, account_id)
+
+
+
+def delete_orphan_data_bucket(s3, s3client, account_id):
+    '''Delete the data bucket when it outlived its stack (for example recreated by an Athena query): a leftover
+    bucket fails the next create of the data collection stack. Called only after that stack is gone.'''
+    bucket_name = f'{BUCKET_PREFIX}{account_id}'
+    try:
+        s3client.head_bucket(Bucket=bucket_name)
+    except s3client.exceptions.ClientError:
+        return
+    logger.info(f'Deleting leftover data bucket {bucket_name}')
+    s3.Bucket(bucket_name).object_versions.delete()
+    s3client.delete_bucket(Bucket=bucket_name)
+
+
+def _exists(cloudformation, stack_name):
+    '''True while the stack exists (including DELETE_FAILED).'''
+    try:
+        cloudformation.describe_stacks(StackName=stack_name)
+        return True
+    except cloudformation.exceptions.ClientError:
+        return False
+
+
+def stop_executions():
+    '''Stop running executions of this prefix's state machines in the data collection account.'''
+    sfn = boto3.client('stepfunctions')
+    for machine in sfn.get_paginator('list_state_machines').paginate().search('stateMachines'):
+        if not machine['name'].startswith(PREFIX):
+            continue
+        for execution in sfn.get_paginator('list_executions').paginate(stateMachineArn=machine['stateMachineArn'],
+                                                                       statusFilter='RUNNING').search('executions'):
+            try:
+                sfn.stop_execution(executionArn=execution['executionArn'], cause='CID test teardown')
+                logger.info(f"stopped {machine['name']} execution {execution['name']}")
+            except sfn.exceptions.ClientError as exc:
+                logger.warning(f"{machine['name']}: {exc}")
+
+
+def remaining_stacks(cloudformation):
+    '''Test stacks that still exist after a teardown, with the reason a delete failed or was canceled.'''
+    checks = [(cloudformation, f'{PREFIX}{name}') for name in
+              ('SupportCaseSummarizationStack', 'OptimizationDataCollectionStack', 'OptimizationDataReadPermissionsStack')]
+    checks += [(cfg.session_for(m).client('cloudformation'), f'{PREFIX}OptimizationDataReadPermissionsStack') for m in cfg.MANAGEMENT]
+    left = []
+    for client, stack_name in checks:
+        try:
+            stack = client.describe_stacks(StackName=stack_name)['Stacks'][0]
+        except client.exceptions.ClientError:
+            continue  # deleted
+        left.append(f"{stack_name}: {stack['StackStatus']} ({stack.get('StackStatusReason') or _failure_reason(client, stack_name)})")
+    return left
+
+def ensure_source_bucket(bucket_name):
+    """Create a module source bucket if it does not exist yet.
+
+    The Kiro and Bedrock modules read from buckets the customer already owns (Kiro
+    activity exports, Bedrock invocation logs). The test seeds synthetic data into
+    them, so create a private bucket in the test region when it is missing rather
+    than failing the whole setup. The test workload stack creates buckets with the
+    same names: deploy it before the first test run (see test/workload-stacks).
+    """
+    s3client = boto3.client('s3', region_name=region)
+    try:
+        s3client.head_bucket(Bucket=bucket_name, ExpectedBucketOwner=account_id)
+        return
+    except s3client.exceptions.ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') not in ('404', 'NoSuchBucket'):
+            raise
+    logger.info('Creating source bucket %s in %s', bucket_name, region)
+    params = {'Bucket': bucket_name}
+    if region != 'us-east-1':
+        params['CreateBucketConfiguration'] = {'LocationConstraint': region}
+    s3client.create_bucket(**params)
+    s3client.put_public_access_block(
+        Bucket=bucket_name,
+        PublicAccessBlockConfiguration={
+            'BlockPublicAcls': True,
+            'IgnorePublicAcls': True,
+            'BlockPublicPolicy': True,
+            'RestrictPublicBuckets': True,
+        },
+    )
+
 
 def trigger_kiro_collection(account_id):
     """Seed a Kiro user-activity report at today's partition and run the collector.
@@ -512,6 +726,7 @@ def trigger_kiro_collection(account_id):
     Lambda synchronously to populate the kiro_user_activity table for the test.
     """
     source_bucket = KIRO_SOURCE_BUCKETS.split(',')[0].strip()
+    ensure_source_bucket(source_bucket)
     now = time.gmtime()
     key = (
         f"kiro/AWSLogs/{account_id}/KiroLogs/user_report/{region}/"
@@ -538,6 +753,7 @@ def trigger_bedrock_collection(account_id):
     source_location = BEDROCK_SOURCE_BUCKETS.split(',')[0].strip()
     source_bucket, _, source_prefix = source_location.partition('/')
     source_prefix = source_prefix.rstrip('/')
+    ensure_source_bucket(source_bucket)
     now = datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     elapsed_seconds = max((now - day_start).total_seconds(), 100)

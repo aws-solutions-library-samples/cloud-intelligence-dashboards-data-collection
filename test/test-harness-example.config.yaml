@@ -1,0 +1,73 @@
+# Example settings for the from-scratch test (run-test-from-scratch.sh, test_from_scratch.py, cleanup.py, diagnose.sh).
+# Copy to test-harness.config.yaml in this folder and edit. The copy is read automatically; this example is not.
+# Without test-harness.config.yaml the test behaves as it always has: one account (the current credentials), CID-DC- names.
+# Do not commit your copy: it holds account ids and AWS profile names. The project gitignore will withhold it from commits.
+#
+# Pick the environment here; there are no command-line options for it.
+active_profile: dev
+
+# Optional. The Python every harness script uses (and python3/pip3 in the build scripts they call).
+# Absolute, ~/..., or relative to the repo root. Default: .venv/bin/python. PYTHON in the environment wins.
+# python: .venv/bin/python
+
+# Optional. Applies to every profile; a profile can override any of these.
+defaults:
+  prefix: CID-DC-                        # ResourcePrefix and stack names
+  bucket_prefix: cid-data-               # data bucket is <bucket_prefix><data collection account>
+  regions_in_scope: us-east-1,eu-west-1  # RegionsInScope
+  region: us-east-1                      # where the stacks go; omit to use the AWS CLI profile's region
+  teardown_before: no                    # ask | yes | no: remove stacks left from an earlier run before deploying
+  teardown_after: ask                    # ask | yes | no: remove the stacks after the tests (ask = y/N prompt)
+  workload_stack: cid-workloads-for-testing  # optional: test workload stack, checked by pr-test.sh, deployed by deploy-workload.sh
+  workload_preset: all                   # Preset for that stack when deploy-workload.sh creates it
+  rebaseline: no                         # ask | yes | no (pr-test.sh): remove the stacks and deploy baseline fresh before testing the PR
+  baseline: main                         # branch, tag or commit with the current production code (used by rebaseline)
+  # pre_test_lambda / post_test_lambda: Lambda(s) run before and after the test, waited for (not async). The post
+  # one also runs when the test fails. One mapping or a list run in order: function (name or ARN, required),
+  # payload, delay_seconds (wait first), aws_profile (default: data collection), region. See the pr-testing profile.
+  stack_tags:                            # tags on every stack the harness deploys (and the test workload stack)
+    - auto-delete: "no"                  # quote values: an unquoted no is a YAML boolean and is refused
+
+profiles:
+  # Same as running without a config file, but with an explicit AWS profile: one account is both roles.
+  # account_id is optional; when given it is checked against the profile.
+  main:
+    description: Old behaviour. Data collection and management in the account of the given profile.
+    data_collection: {aws_profile: example-single}
+
+  # Data collection in a member finops account but leveraging a payer/management (multiple payers supported).
+  dev:
+    description: Separate data collection and management
+    data_collection: {aws_profile: example-dev-finops, account_id: '111111111111'}
+    management:
+      - {aws_profile: example-dev-payer-1, account_id: '222222222222'}
+
+  pr-testing:
+    description: PR testing environment.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+    # Test workload manager (test/workload-stacks). The second call finishes what needs the first (Transit Gateway).
+    pre_test_lambda:
+      - {function: cid-test-manager, payload: {phase: up, primary: true}}
+      - {function: cid-test-manager, payload: {phase: up}, delay_seconds: 300}
+    post_test_lambda:
+      - {function: cid-test-manager, payload: {phase: down}}
+      - {function: cid-test-manager, payload: {phase: down}, delay_seconds: 300}
+
+  pr-update:
+    description: PR environment testing of an update process.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+
+  # rebaseline (pr-test.sh only): remove the test stacks, deploy the baseline branch, tag or commit fresh, and
+  # only if every stack completes, test the PR as an update over it (the PR run then skips teardown_before).
+  pr-update-full:
+    description: PR environment testing of an update process. This ensures the current main branch is deployed first.
+    data_collection: {aws_profile: example-pr-finops, account_id: '444444444444'}
+    management:
+      - {aws_profile: example-pr-payer, account_id: '555555555555'}
+    rebaseline: yes
+
+

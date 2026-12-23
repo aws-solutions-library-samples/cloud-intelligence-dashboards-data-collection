@@ -605,6 +605,14 @@ existing tables, crawlers, or wiring, also test an in-place upgrade:
 3. Check that the stack update completes, then query the changed tables before
    and after the next crawl.
 
+### 6.8 Test environment
+
+Run the suite against a branch with `test/pr-test.sh` and keep the test workload
+(`test/workload-stacks/`) deployed in the data collection account, so every module
+has resources to collect. Accounts, regions and prefixes go in the gitignored
+`test/test-harness.config.yaml`, never in committed files. Procedure and safety
+rules: [pr-testing/pr-testing.md](pr-testing/pr-testing.md).
+
 ---
 
 ## 7. Review Checklist for Module Changes

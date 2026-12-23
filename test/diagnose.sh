@@ -6,7 +6,12 @@
 set -o pipefail
 
 PREFIX="CID-DC-"
-REGION=$(aws configure get region 2>/dev/null || echo "us-east-1")
+BUCKET_PREFIX="cid-data-"
+# optional test-harness.config.yaml next to this script: prefixes, AWS profile, region
+. "$(dirname "$0")/python-env.sh" || exit 1
+harness_cfg=$("$PYTHON" "$(dirname "$0")/test_harness_config.py") || exit 1
+eval "$harness_cfg"
+REGION=${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || echo "us-east-1")}
 ACCOUNT_ID=$(aws sts get-caller-identity --query "Account" --output text)
 LOOKBACK_MINS=${1:-60}  # default 60 minutes, override with first arg
 
@@ -121,8 +126,8 @@ echo -e "Summary: ${GREEN}${succeeded_count} succeeded${NC}, ${RED}${failed_coun
 echo ""
 echo -e "${CYAN}--- Lambda Errors (last ${LOOKBACK_MINS}m) ---${NC}"
 
-START_MS=$(python3 -c "import time; print(int((time.time() - ${LOOKBACK_MINS}*60) * 1000))")
-END_MS=$(python3 -c "import time; print(int(time.time() * 1000))")
+START_MS=$("$PYTHON" -c "import time; print(int((time.time() - ${LOOKBACK_MINS}*60) * 1000))")
+END_MS=$("$PYTHON" -c "import time; print(int(time.time() * 1000))")
 
 lambda_functions=$(aws lambda list-functions \
     --query "Functions[?starts_with(FunctionName, '${PREFIX}')].FunctionName" \
@@ -183,7 +188,7 @@ fi
 # 5. Check S3 data bucket contents
 echo ""
 echo -e "${CYAN}--- S3 Data Bucket ---${NC}"
-BUCKET="cid-data-${ACCOUNT_ID}"
+BUCKET="${BUCKET_PREFIX}${ACCOUNT_ID}"
 
 if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
     echo -e "${GREEN}✓ Bucket exists: $BUCKET${NC}"
