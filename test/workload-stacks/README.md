@@ -107,6 +107,8 @@ RDS instances.
 | Generator | Lambda calling Amazon Nova models through 8 tagged application inference profiles and 6 tagged IAM roles, with a `user` session tag, on 6 schedules (weekday dev and prod, nightly finance, weekend, Wednesday burst, month start) | Lambda that backfills `KiroBackfillDays` days at creation, then rewrites the last 2 days each day at 02:10 UTC |
 | Extra | Custom resource that turns on Bedrock model invocation logging (text only) to the bucket | Read grant for `KiroCollectorRoleArn` in the bucket policy |
 
+Without this stack, the from-scratch test creates both source buckets itself (empty, private) so it can seed one Kiro report and the Bedrock test invocations. Those buckets then block this stack from being created, because it owns the same names. Deploy the workload stack before the first test run, or empty and delete the two buckets first.
+
 - Bedrock invocation logging is a single setting per account and Region. If it already points somewhere
   else, it is left unchanged and the output `BedrockInvocationLoggingApplied` is `false`. On delete it is
   removed only if it still points at this bucket.
