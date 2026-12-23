@@ -215,7 +215,7 @@ if __name__ == '__main__':
         sys.exit(0)
     if CONFIG_FILE.exists():
         q = shlex.quote
-        lines = [f'PREFIX={q(PREFIX)}', f'BUCKET_PREFIX={q(BUCKET_PREFIX)}',
+        lines = [f'HARNESS_PROFILE={q(SETTINGS["profile"])}', f'PREFIX={q(PREFIX)}', f'BUCKET_PREFIX={q(BUCKET_PREFIX)}',
                  f'MGMT_PROFILES={q(" ".join(m["aws_profile"] for m in MANAGEMENT))}']
         if DATA_COLLECTION.get('aws_profile'):
             lines.append(f'export AWS_PROFILE={q(DATA_COLLECTION["aws_profile"])}')

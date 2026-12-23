@@ -20,7 +20,8 @@
 #      stacks; deploy the baseline templates fresh. Stop here if any stack does not complete (baseline.log).
 #   5. Run test/run-test-from-scratch.sh in the worktree; pytest writes junit.xml. After a rebaseline this is an
 #      update of the baseline stacks (the run's config copy has teardown_before: no).
-#   6. Write test/results/<ref>-<time>/summary.md: test results and CloudFormation failures (read-only).
+#   6. Write test/results/<profile>-<time>/summary.md: test results and CloudFormation failures (read-only).
+#      <profile> is the config's active_profile (no-config without the file); the ref is in run-info.txt.
 #
 # Exit code: 0 when every test passed and no stack failed, 1 otherwise.
 # shellcheck disable=SC2155
@@ -45,10 +46,18 @@ for arg in "$@"; do
     esac
 done
 
+# Load the config first: the results folder is named after the active profile.
+HARNESS_PROFILE=no-config
+WORKLOAD_STACK=""
+BASELINE=""
+REBASELINE=""
+. "$(dirname "$0")/python-env.sh" || exit 1
+harness_cfg=$(cd "$repo/test" && "$PYTHON" test_harness_config.py) || exit 1
+eval "$harness_cfg"
+
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-safe_ref=${ref//\//-}
-results="$repo/test/results/$safe_ref-$stamp"
+results="$repo/test/results/$HARNESS_PROFILE-$stamp"
 worktree=$(mktemp -d "${TMPDIR:-/tmp}/cid-pr-test-XXXXXX")
 mkdir -p "$results"
 
@@ -105,12 +114,6 @@ else
 fi
 
 # 3. workload stack (check only; deploy it with test/workload-stacks/deploy-workload.sh)
-WORKLOAD_STACK=""
-BASELINE=""
-REBASELINE=""
-. "$(dirname "$0")/python-env.sh" || exit 1
-harness_cfg=$(cd "$repo/test" && "$PYTHON" test_harness_config.py) || exit 1
-eval "$harness_cfg"
 if [ -n "$WORKLOAD_STACK" ]; then
     status=$(aws cloudformation describe-stacks --stack-name "$WORKLOAD_STACK" --query 'Stacks[0].StackStatus' --output text 2>/dev/null)
     case $status in
@@ -121,6 +124,7 @@ if [ -n "$WORKLOAD_STACK" ]; then
 fi
 
 {
+    echo "profile: $HARNESS_PROFILE"
     echo "ref: $ref"
     echo "commit: $commit"
     echo "started: $since"

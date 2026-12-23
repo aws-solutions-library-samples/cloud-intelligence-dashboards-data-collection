@@ -11,7 +11,7 @@ how to read a failure. For reviewing the code itself, see [pr-review.md](../pr-r
 |---|---|
 | `test/test-harness.config.yaml` | Your accounts: AWS profiles, region, prefixes, management accounts, teardown, workload stack. Gitignored; start from `test/test-harness-example.config.yaml`. Without it, the current credentials' account is used for everything |
 | `test/workload-stacks/deploy-workload.sh` | Creates or updates the test workload stack, so the modules have resources to collect. Deploy once per account and keep it |
-| `test/pr-test.sh <branch \| pr/<n>>` | Checks the ref out into a temporary worktree, runs the from-scratch test there, writes `test/results/<ref>-<time>/` |
+| `test/pr-test.sh <branch \| pr/<n>>` | Checks the ref out into a temporary worktree, runs the from-scratch test there, writes `test/results/<profile>-<time>/` (active profile, UTC time; the ref is in `run-info.txt`) |
 | `--harness=auto\|own\|this` | Which `test/` runs. `auto` (default): the ref's own when it has `test/test_harness_config.py`, otherwise this checkout's copied over it (refs from before the config-file harness was merged; `test_from_scratch.py` stays the ref's). Use `own` for module PRs, which add their module to `test/utils.py`: `this` replaces that file and warns |
 | `test/run-test-from-scratch.sh` | The test itself: uploads templates, deploys the stacks, triggers collection, checks the Athena tables |
 | `test/baseline.py` | `teardown` / `deploy` for a `rebaseline` run, called by `pr-test.sh` (`run-test-from-scratch.sh --deploy-only` for the deploy) |
