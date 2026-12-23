@@ -138,6 +138,7 @@ Resources:
         - [!Ref Boto3LayerArn]
         - !Ref AWS::NoValue
       Timeout: 900
+      MemorySize: 256 # the RDS engine versions and service lifecycle catalogs exceed 128 MB
       Role: !GetAtt LambdaRole.Arn
       Environment:
         Variables:
