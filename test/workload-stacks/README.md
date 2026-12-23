@@ -1,5 +1,14 @@
 # CID test workload stacks
 
+> [!WARNING]
+> **These stacks deploy live AWS resources that cost money.** Deploy them only if you need comprehensive
+> integration testing. You do not need them to run the from-scratch test; without them, tests for modules with
+> nothing to collect fail.
+>
+> Some charges continue until you delete the stack, including storage, snapshots, daily Bedrock calls and the
+> ECR interface endpoints (about 15 USD a month when ECS is on). The default `Preset=all` turns on every module
+> except WorkSpaces. See [How cost is kept down](#how-cost-is-kept-down).
+
 CloudFormation templates that deploy the smallest set of AWS resources that gives each CID
 data-collection module something to collect, so the from-scratch test (`test/run-test-from-scratch.sh`)
 and the dashboards have real data in a test account.
