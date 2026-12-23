@@ -6,8 +6,9 @@
 # Which Python, first match wins:
 #   1. PYTHON from the environment (pr-test.sh exports it, so runs in its temporary clone use the same one)
 #   2. python: in test/test-harness.config.yaml (top-level key; absolute, ~/..., or relative to the repo root)
-#   3. <repo>/.venv/bin/python. Create it once with:
+#   3. <repo>/.venv/bin/python, if it has boto3, pytest and PyYAML. Create it once with:
 #        python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
+#   4. python3 from PATH, exactly as before this file existed (no wrappers)
 #
 # The repo's build scripts call python3 and pip3 by name (boto3-layer-build.sh installs with pip3 and imports
 # with python3), and on a machine where those are different Pythons the build fails. So this puts a directory
@@ -25,13 +26,20 @@ if [ -z "${PYTHON:-}" ] && [ -f "$_here/test-harness.config.yaml" ]; then
     esac
     [ -n "$PYTHON" ] && _python_from="python: in $_here/test-harness.config.yaml"
 fi
-if [ -z "${PYTHON:-}" ]; then
+if [ -z "${PYTHON:-}" ] && [ -x "$_repo/.venv/bin/python" ] \
+        && "$_repo/.venv/bin/python" -c 'import boto3, pytest, yaml' 2>/dev/null; then
     PYTHON="$_repo/.venv/bin/python"
 fi
+if [ -z "${PYTHON:-}" ]; then
+    # Nothing chosen: behave as these scripts always have and use python3 from PATH (no wrappers, no version check).
+    PYTHON=$(command -v python3) || { echo "python3 not found on PATH" >&2; exit 1; }
+    export PYTHON
+    unset _here _repo
+    return 0
+fi
 if [ ! -x "$PYTHON" ]; then
-    echo "No Python at $PYTHON${_python_from:+ (from $_python_from)}. Either create the repo venv:" >&2
+    echo "No Python at $PYTHON${_python_from:+ (from $_python_from)}. Fix that setting, or create the repo venv:" >&2
     echo "  python3.14 -m venv .venv && .venv/bin/pip install -r test/requirements.txt" >&2
-    echo "or set python: in test/test-harness.config.yaml (or PYTHON) to an interpreter with the packages in test/requirements.txt." >&2
     exit 1
 fi
 if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
