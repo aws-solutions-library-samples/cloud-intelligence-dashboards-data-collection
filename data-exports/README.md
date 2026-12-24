@@ -17,6 +17,15 @@ For deployment instructions, please refer to the documentation at: https://docs.
 
 Check code here: [data-exports-aggregation.yaml](deploy/data-exports-aggregation.yaml)
 
+### Encryption of the destination bucket
+
+By default the destination bucket uses SSE-S3 (AES256). Set `DataExportsBucketEncryption` to `SSE-KMS` in the Destination stack to set the default encryption of the bucket to SSE-KMS with the AWS managed key (`aws/s3`), for example in accounts that enforce AWS Control Tower control `CT.S3.PR.10`.
+
+* Objects already in the bucket keep their encryption. The bucket default applies only to objects written without an encryption header. An object written with an explicit SSE-S3 header stays SSE-S3.
+* The AWS managed key cannot be used by principals in other accounts. If another account reads the bucket, this option does not fit.
+* Only the destination bucket changes. The local bucket (`LegacyLocalBucket=yes` or `SecondaryDestinationBucket`) keeps SSE-S3.
+* The parameter does not set a customer managed key.
+
 
 ### Basic Architecture of Data Exports
 ![Basic Architecture of Data Exports](/.images/architecture-data-exports.png  "Basic Architecture of Data Exports")

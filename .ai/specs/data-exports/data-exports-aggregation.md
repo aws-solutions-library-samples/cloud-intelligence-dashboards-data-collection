@@ -109,6 +109,7 @@ Each crawler excludes:
 | `ResourcePrefix` | `cid` | Prefix for all resource names |
 | `ManageCUR2/FOCUS/COH/Carbon` | `no` | Enable each export type |
 | `SourceAccountIds` | `''` | Comma-separated source account IDs (destination only) |
+| `DataExportsBucketEncryption` | `SSE-S3` | Default encryption of `DestinationS3`: `SSE-S3` (AES256) or `SSE-KMS` (AWS managed key `aws/s3`, bucket key enabled). `SourceS3` always stays SSE-S3 |
 | `EnableSCAD` | `yes` | Include Split Cost Allocation Data in CUR 2.0 |
 | `EnableIAMPrincipalData` | `yes` | Include IAM principal (`line_item_iam_principal`) in CUR 2.0 |
 | `EnableStandardizedCostAndRate` | `yes` | Set `INCLUDE_STANDARDIZED_COST_AND_RATE` in CUR 2.0: adds 14 `cost_analytics_*` columns |
